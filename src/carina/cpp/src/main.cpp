@@ -70,13 +70,14 @@ int main(int argc, char** argv) {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
 
-    // 0. Fast O(1)-RAM streaming geometric span peek (for FASTQ/FASTA; BAM/uBAM goes directly to unified loader)
+    // 0. Fast O(1)-RAM streaming geometric span peek (for FASTQ/FASTA and BAM/uBAM)
+    constexpr size_t GEOM_SPAN_BP = 605;
     bool input_is_bam = is_bam_file(fq1);
     bool all_short_geom = true;
     size_t peek_count = 0;
     if (input_is_bam) {
         bool has_long = false;
-        if (!peek_bam_zlib(fq1, 1000, 605, peek_count, has_long)) {
+        if (!peek_bam_zlib(fq1, GEOM_SPAN_BP, peek_count, has_long)) {
             std::cerr << "[ERROR] Corrupt or truncated BAM input: " << fq1 << "\n";
             return 2;
         }
@@ -90,7 +91,6 @@ int main(int argc, char** argv) {
         gzbuffer(gz, 1 << 20);
         std::vector<char> buf(65536);
         std::string line, seq, plus, qual;
-        constexpr size_t GEOM_SPAN_BP = 605;
         while (gz_readline(gz, line, buf)) {
             if (line.empty()) continue;
             if (line[0] == '@') {

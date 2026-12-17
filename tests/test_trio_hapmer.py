@@ -320,3 +320,50 @@ def test_trio_shallow_wrong_and_bad_inputs_exit_2(tmp_path: Path) -> None:
     ):
         r = subprocess.run(cmd, capture_output=True, text=True)
         assert r.returncode == 2, f"Expected exit 2 for {cmd}, got {r.returncode}: {r.stderr}"
+
+
+def test_mixed_length_ubam_peek_order_independent(tmp_path: Path) -> None:
+    """Mixed-length uBAM acceptance and output must not depend on the 1,000-record boundary."""
+    rng = np.random.default_rng(73)
+    ref = _rand_dna(rng, 50000)
+    reads: list[tuple[str, str, str]] = []
+    for i, length in enumerate([500] * 1000 + [2000] * 1000):
+        start = int(rng.integers(0, len(ref) - length + 1))
+        seq = ref[start : start + length]
+        if int(rng.integers(0, 2)):
+            seq = _revcomp(seq)
+        reads.append((f"q{i}", seq, "I" * length))
+    swapped = list(reads)
+    swapped[999], swapped[1000] = swapped[1000], swapped[999]
+
+    bam_1001 = tmp_path / "mixed_1001.bam"
+    bam_1000 = tmp_path / "mixed_1000.bam"
+    fq_1001 = tmp_path / "mixed_1001.fq"
+    short_bam = tmp_path / "short_only.bam"
+    trunc_bam = tmp_path / "truncated.bam"
+    empty_bam = tmp_path / "empty.bam"
+
+    _write_ubam(bam_1001, reads)
+    _write_ubam(bam_1000, swapped)
+    _write_fq(fq_1001, reads)
+    _write_ubam(short_bam, reads[:1000])
+    # Truncate mid-member so zlib reports a truncated stream rather than a clean EOF.
+    short_bytes = short_bam.read_bytes()
+    trunc_bam.write_bytes(short_bytes[: len(short_bytes) // 2])
+    _write_ubam(empty_bam, [])
+
+    res_1001 = assemble(bam_1001, tmp_path / "out_1001.fa", threads=2)
+    res_1000 = assemble(bam_1000, tmp_path / "out_1000.fa", threads=2)
+    res_fq = assemble(fq_1001, tmp_path / "out_fq.fa", threads=2)
+    res_empty = assemble(empty_bam, tmp_path / "out_empty.fa", threads=2)
+
+    assert res_1001.mode == res_1000.mode == res_fq.mode == "unified_ec_phased_graph_poa"
+    assert res_1001.n_contigs >= 1 and res_1001.total_bp > 0
+    assert res_1001.fasta_path.read_bytes() == res_1000.fasta_path.read_bytes() == res_fq.fasta_path.read_bytes()
+    assert res_empty.n_contigs == 0
+
+    core = str(find_or_build_core())
+    r_short = subprocess.run([core, "-1", str(short_bam), "-o", str(tmp_path / "o_short.fa"), "-t", "2"], capture_output=True, text=True)
+    assert r_short.returncode == 2 and "Short-read BAM" in r_short.stderr
+    r_trunc = subprocess.run([core, "-1", str(trunc_bam), "-o", str(tmp_path / "o_trunc.fa"), "-t", "2"], capture_output=True, text=True)
+    assert r_trunc.returncode == 2 and "Corrupt or truncated BAM" in r_trunc.stderr

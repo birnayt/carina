@@ -316,8 +316,8 @@ static inline bool read_bam_zlib(const std::string& path, std::vector<std::pair<
 }
 
 
-// Streaming O(1)-RAM BAM peek: checks up to max_records primary reads for any read >= long_bp
-static inline bool peek_bam_zlib(const std::string& path, size_t max_records, size_t long_bp, size_t& n_seen, bool& has_long) {
+// Streaming O(1)-RAM BAM peek: scans primary reads until any read >= long_bp or verified EOF
+static inline bool peek_bam_zlib(const std::string& path, size_t long_bp, size_t& n_seen, bool& has_long) {
     n_seen = 0; has_long = false;
     gzFile gz = gzopen(path.c_str(), "rb");
     if (!gz) return false;
@@ -348,7 +348,7 @@ static inline bool peek_bam_zlib(const std::string& path, size_t max_records, si
     }
     std::vector<uint8_t> rec;
     uint32_t block_size = 0;
-    while (n_seen < max_records) {
+    while (true) {
         int r = gzread(gz, &block_size, 4);
         if (r == 0) break;
         if (r != 4 || block_size < 32) { gzclose(gz); return false; }
@@ -361,8 +361,11 @@ static inline bool peek_bam_zlib(const std::string& path, size_t max_records, si
         ++n_seen;
         if ((size_t)l_seq >= long_bp) { has_long = true; break; }
     }
-    gzclose(gz);
-    return true;
+    int gz_err = Z_OK;
+    gzerror(gz, &gz_err);
+    bool eof_ok = has_long || ((gzeof(gz) != 0) && (gz_err == Z_OK || gz_err == Z_STREAM_END));
+    int close_rc = gzclose(gz);
+    return eof_ok && (has_long || close_rc == Z_OK);
 }
 
 static inline bool is_bam_file(const std::string& path) {
