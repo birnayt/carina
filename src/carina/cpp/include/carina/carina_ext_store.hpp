@@ -374,11 +374,12 @@ static inline bool stream_load_packed_reads(
         batch_out.resize(B);
         #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 64)
         for (size_t i = 0; i < B; ++i) {
-            std::string s = carina::sanitize_seq(batch_in[i].seq);
+            std::string s = carina::normalize_seq_keep_n(batch_in[i].seq);
             float mq = batch_in[i].qual.empty() ? 20.0f : (float)carina::compute_mean_q(batch_in[i].qual);
-            std::string rc = carina::revcomp(s);
+            std::string rc = carina::revcomp_keep_n(s);
             bool flipped = false;
             if (rc < s) { s.swap(rc); flipped = true; }
+            for (char& c : s) { if (c == 'N') c = 'A'; }
             PackedRecOut pr;
             pr.len = (uint32_t)s.size();
             pr.mean_q = mq;

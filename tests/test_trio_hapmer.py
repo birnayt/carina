@@ -366,3 +366,95 @@ def test_mixed_length_ubam_peek_order_independent(tmp_path: Path) -> None:
     assert r_short.returncode == 2
     r_trunc = subprocess.run([core, "-1", str(trunc_bam), "-o", str(tmp_path / "o_trunc.fa"), "-t", "2"], capture_output=True, text=True)
     assert r_trunc.returncode == 2
+
+
+def test_trio_parental_n_bases_skipped_and_rc_invariant(tmp_path: Path) -> None:
+    """N/IUPAC bases in parental reads are skipped by Trio 31-mer counting (not turned into A) and remain RC-invariant."""
+    rng = np.random.default_rng(60602)
+    base = _rand_dna(rng, 160000)
+    p1 = _mutate(rng, base, 0.001)
+    p2 = _mutate(rng, base, 0.001)
+    m1 = _mutate(rng, base, 0.001)
+    m2 = _mutate(rng, base, 0.001)
+
+    child_reads = _sample_long(rng, [p1, m1], cov=15.0, rlen=10000, err=0.001)
+    pat_reads = _sample_long(rng, [p1, p2], cov=15.0, rlen=10000, err=0.001)
+
+    # Sample identical maternal read intervals ONCE, then mask 40 loci with 5-bp N/IUPAC tracts on the exact same reads
+    m1_masked = list(m1)
+    for k in range(40):
+        pos = 2000 + k * 3500
+        m1_masked[pos : pos + 5] = list("NNRYN")
+    m1_n = "".join(m1_masked)
+
+    def _rc_iupac(s: str) -> str:
+        trans = str.maketrans("ACGTacgt", "TGCAtgca")
+        return "".join(c.translate(trans) if c in "ACGTacgt" else "N" for c in reversed(s))
+
+    mat_clean_reads: list[tuple[str, str, str]] = []
+    mat_n_reads: list[tuple[str, str, str]] = []
+    idx = 0
+    for clean_seq, masked_seq in ((m1, m1_n), (m2, m2)):
+        L = len(clean_seq)
+        n_reads = max(4, int(round(15.0 * L / 10000)))
+        for _ in range(n_reads):
+            pos = int(rng.integers(0, L - 10000))
+            s_clean = clean_seq[pos : pos + 10000]
+            s_mask = masked_seq[pos : pos + 10000]
+            flip = bool(rng.random() < 0.5)
+            if flip:
+                s_clean = _revcomp(s_clean)
+                s_mask = _rc_iupac(s_mask)
+            # Apply identical point substitutions to both copies so the ONLY difference is the N/IUPAC mask
+            arr_c = list(s_clean)
+            arr_m = list(s_mask)
+            n_mut = max(1, int(round(len(arr_c) * 0.001)))
+            for mp in rng.choice(len(arr_c), size=n_mut, replace=False):
+                mp_i = int(mp)
+                if arr_m[mp_i] in "ACGT":
+                    opts = [b for b in "ACGT" if b != arr_c[mp_i]]
+                    alt = str(rng.choice(opts))
+                    arr_c[mp_i] = alt
+                    arr_m[mp_i] = alt
+            mat_clean_reads.append((f"m{idx}", "".join(arr_c), "I" * 10000))
+            mat_n_reads.append((f"m{idx}", "".join(arr_m), "I" * 10000))
+            idx += 1
+
+    mat_n_rc = [(n, _rc_iupac(s), q[::-1]) for n, s, q in mat_n_reads]
+
+    child_fq = tmp_path / "child.fq"
+    pat_fq = tmp_path / "pat.fq"
+    mat_clean_fq = tmp_path / "mat_clean.fq"
+    mat_n_fq = tmp_path / "mat_n.fq"
+    mat_n_rc_fq = tmp_path / "mat_n_rc.fq"
+    _write_fq(child_fq, child_reads)
+    _write_fq(pat_fq, pat_reads)
+    _write_fq(mat_clean_fq, mat_clean_reads)
+    _write_fq(mat_n_fq, mat_n_reads)
+    _write_fq(mat_n_rc_fq, mat_n_rc)
+
+    res_clean = assemble(
+        child_fq, tmp_path / "clean.fa",
+        paternal=pat_fq, maternal=mat_clean_fq,
+        out_hap1=tmp_path / "clean_h1.fa", out_hap2=tmp_path / "clean_h2.fa",
+        threads=4,
+    )
+    res_n = assemble(
+        child_fq, tmp_path / "n.fa",
+        paternal=pat_fq, maternal=mat_n_fq,
+        out_hap1=tmp_path / "n_h1.fa", out_hap2=tmp_path / "n_h2.fa",
+        threads=4,
+    )
+    res_n_rc = assemble(
+        child_fq, tmp_path / "n_rc.fa",
+        paternal=pat_fq, maternal=mat_n_rc_fq,
+        out_hap1=tmp_path / "n_rc_h1.fa", out_hap2=tmp_path / "n_rc_h2.fa",
+        threads=4,
+    )
+
+    clean_m = res_clean.stats["mat_hapmers"]
+    n_m = res_n.stats["mat_hapmers"]
+    assert n_m < clean_m, f"Expected N/IUPAC masking to strictly reduce mat_hapmers: clean={clean_m} vs n={n_m}"
+    assert n_m == res_n_rc.stats["mat_hapmers"]
+    for a, b in (("n.fa", "n_rc.fa"), ("n_h1.fa", "n_rc_h1.fa"), ("n_h2.fa", "n_rc_h2.fa")):
+        assert hashlib.sha256((tmp_path / a).read_bytes()).hexdigest() == hashlib.sha256((tmp_path / b).read_bytes()).hexdigest()
