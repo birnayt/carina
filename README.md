@@ -4,7 +4,7 @@
 
 **v0.5.0** · One command assembles PacBio HiFi, Oxford Nanopore, Illumina paired-end, or an unlabeled mix of all three — no technology flags, genome size, or ploidy switch.
 
-https://github.com/user-attachments/assets/8e872319-a225-4d9e-a840-8d3d904ec90f
+https://github.com/user-attachments/assets/3f6a5c64-9938-45e0-8625-1082d69787e5
 
 **CARINA** (**C**overage-**A**daptive **R**egime-**I**nvariant **N**on-parametric **A**ssembler) is a C++20/OpenMP haplotype-resolved *de novo* assembler with zero tuning knobs. It learns read regimes, error profiles, and local ploidy from the reads themselves, and can phase haplotypes from parental reads.
 
