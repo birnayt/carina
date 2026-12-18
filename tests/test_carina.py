@@ -1161,3 +1161,133 @@ def test_v050_routing_bam_mixed_multifile_and_trio_mode_vocab(tmp_path: Path) ->
 
     res = assemble(fq_long, tmp_path / "ext_ok.fa", external_mem=True, threads=2)
     assert res.trio_mode == "proband_only"
+
+
+def test_ambiguous_n_iupac_reverse_complement_bit_exact_invariance(tmp_path: Path) -> None:
+    """Ambiguous N/IUPAC bases preserve bit-exact RC invariance across in-memory, short-read PE, global-RC external-mem, and BAM inputs."""
+    import struct
+    import zlib
+
+    rng = np.random.default_rng(60601)
+    genome = _rand_dna(rng, 40000)
+    raw_reads = _sample_reads(rng, [genome], cov=20.0, rlen=5000, err=0.001, circular=True)
+    iupac = list("NRYSWKM")
+    reads_n: list[tuple[str, str, str]] = []
+    for name, seq, qual in raw_reads:
+        arr = list(seq)
+        arr[2000:2005] = list("NNNNN")
+        for pos in rng.choice(len(arr), size=max(1, len(arr) // 100), replace=False):
+            arr[int(pos)] = str(rng.choice(iupac))
+        reads_n.append((name, "".join(arr), qual))
+
+    def _rc_iupac(s: str) -> str:
+        trans = str.maketrans("ACGTacgt", "TGCAtgca")
+        return "".join(c.translate(trans) if c in "ACGTacgt" else "N" for c in reversed(s))
+
+    reads_rc = [(n, _rc_iupac(s), q[::-1]) for n, s, q in reads_n]
+    reads_shuf_rc = list(reads_n)
+    rng.shuffle(reads_shuf_rc)
+    reads_shuf_rc = [
+        (n, _rc_iupac(s), q[::-1]) if rng.random() < 0.5 else (n, s, q)
+        for n, s, q in reads_shuf_rc
+    ]
+
+    fq_orig = tmp_path / "n_orig.fq"
+    fq_rc = tmp_path / "n_rc.fq"
+    fq_shuf = tmp_path / "n_shuf.fq"
+    _write_fq(fq_orig, reads_n)
+    _write_fq(fq_rc, reads_rc)
+    _write_fq(fq_shuf, reads_shuf_rc)
+
+    # In-memory long-read engine: orig == global RC == shuffled random-50% RC
+    r_in_orig = assemble(fq_orig, tmp_path / "in_orig.fa", threads=4)
+    r_in_rc = assemble(fq_rc, tmp_path / "in_rc.fa", threads=4)
+    r_in_shuf = assemble(fq_shuf, tmp_path / "in_shuf.fa", threads=4)
+    assert r_in_orig.n_contigs >= 1 and r_in_orig.total_bp >= 35000
+    h_in_orig = hashlib.sha256((tmp_path / "in_orig.fa").read_bytes()).hexdigest()
+    assert h_in_orig == hashlib.sha256((tmp_path / "in_rc.fa").read_bytes()).hexdigest()
+    assert h_in_orig == hashlib.sha256((tmp_path / "in_shuf.fa").read_bytes()).hexdigest()
+
+    # External-memory long-read engine: orig == global RC
+    r_ext_orig = assemble(fq_orig, tmp_path / "ext_orig.fa", external_mem=True, threads=4)
+    r_ext_rc = assemble(fq_rc, tmp_path / "ext_rc.fa", external_mem=True, threads=4)
+    assert r_ext_orig.n_contigs >= 1 and r_ext_orig.total_bp >= 35000
+    assert (
+        hashlib.sha256((tmp_path / "ext_orig.fa").read_bytes()).hexdigest()
+        == hashlib.sha256((tmp_path / "ext_rc.fa").read_bytes()).hexdigest()
+    )
+
+    # Aligned reverse-strand (0x10) BAM with N bases matches FASTQ bit-for-bit
+    buf = bytearray(b"BAM\x01" + struct.pack("<I", 0) + struct.pack("<i", 1))
+    ref_name = b"chr1\x00"
+    buf += struct.pack("<I", len(ref_name)) + ref_name + struct.pack("<I", 50000)
+    nt16 = {"=": 0, "A": 1, "C": 2, "M": 3, "G": 4, "R": 5, "S": 6, "V": 7, "T": 8, "W": 9, "Y": 10, "K": 12, "N": 15}
+    for name, seq, qual in reads_n:
+        bam_seq = _rc_iupac(seq)
+        bam_qual = qual[::-1]
+        rn = name.encode("ascii") + b"\x00"
+        L = len(bam_seq)
+        packed = bytearray((L + 1) // 2)
+        for idx_b, ch in enumerate(bam_seq):
+            v = nt16.get(ch.upper(), 15)
+            packed[idx_b >> 1] |= (v << 4) if (idx_b & 1) == 0 else v
+        qbytes = bytes(max(0, min(93, ord(c) - 33)) for c in bam_qual)
+        core_hdr = struct.pack("<iiBBHHHiiii", 0, 0, len(rn), 60, 4680, 0, 0x10, L, -1, -1, 0)
+        rec = core_hdr + rn + bytes(packed) + qbytes
+        buf += struct.pack("<I", len(rec)) + rec
+
+    def _bgzf(raw: bytes) -> bytes:
+        c = zlib.compressobj(6, zlib.DEFLATED, -15)
+        cd = c.compress(raw) + c.flush()
+        return (
+            struct.pack("<BBBBIBBHBBHH", 31, 139, 8, 4, 0, 0, 255, 6, 66, 67, 2, len(cd) + 25)
+            + cd
+            + struct.pack("<II", zlib.crc32(raw) & 0xFFFFFFFF, len(raw))
+        )
+
+    raw_bam = bytes(buf)
+    bam_path = tmp_path / "n_rev.bam"
+    with bam_path.open("wb") as fp:
+        for off in range(0, len(raw_bam), 65000):
+            fp.write(_bgzf(raw_bam[off : off + 65000]))
+        fp.write(_bgzf(b""))
+    assemble(bam_path, tmp_path / "in_bam.fa", threads=4)
+    assert hashlib.sha256((tmp_path / "in_bam.fa").read_bytes()).hexdigest() == h_in_orig
+
+    # Short-read PE engine with N/IUPAC bases: orig == global RC
+    sr_r1, sr_r2 = [], []
+    for i in range(1600):
+        pos = int(rng.integers(0, len(genome) - 360))
+        frag = genome[pos : pos + 360]
+        s1 = list(frag[:150])
+        s2 = list(_revcomp(frag[-150:]))
+        if (i % 7) == 0:
+            s1[70] = "N"
+            s2[70] = "R"
+        sr_r1.append((f"sr{i}/1", "".join(s1), "I" * 150))
+        sr_r2.append((f"sr{i}/2", "".join(s2), "I" * 150))
+    sr_r1_rc = [(n, _rc_iupac(s), q[::-1]) for n, s, q in sr_r1]
+    sr_r2_rc = [(n, _rc_iupac(s), q[::-1]) for n, s, q in sr_r2]
+    sr1_f, sr2_f = tmp_path / "sr_n_1.fq", tmp_path / "sr_n_2.fq"
+    sr1_rc_f, sr2_rc_f = tmp_path / "sr_n_rc_1.fq", tmp_path / "sr_n_rc_2.fq"
+    _write_fq(sr1_f, sr_r1); _write_fq(sr2_f, sr_r2)
+    _write_fq(sr1_rc_f, sr_r1_rc); _write_fq(sr2_rc_f, sr_r2_rc)
+    r_sr_orig = assemble(sr1_f, tmp_path / "sr_n_orig.fa", reads2=sr2_f, threads=4)
+    r_sr_rc = assemble(sr1_rc_f, tmp_path / "sr_n_rc.fa", reads2=sr2_rc_f, threads=4)
+    assert r_sr_orig.n_contigs >= 1 and r_sr_orig.total_bp >= 35000
+    assert (
+        hashlib.sha256((tmp_path / "sr_n_orig.fa").read_bytes()).hexdigest()
+        == hashlib.sha256((tmp_path / "sr_n_rc.fa").read_bytes()).hexdigest()
+    )
+
+    # Symmetric opposite control: all-N reads emit 0 contigs in-memory and fail cleanly (exit 2) under --external-mem
+    all_n_fq = tmp_path / "all_n.fq"
+    _write_fq(all_n_fq, [(f"n{i}", "N" * 2000, "I" * 2000) for i in range(40)])
+    r_all_n = assemble(all_n_fq, tmp_path / "all_n.fa", threads=2)
+    assert r_all_n.n_contigs == 0 and r_all_n.total_bp == 0
+    core = str(CarinaAssembler(threads=2).core_bin)
+    p_ext_n = subprocess.run(
+        [core, "--reads", str(all_n_fq), "--out", str(tmp_path / "all_n_ext.fa"), "--external-mem"],
+        capture_output=True, text=True,
+    )
+    assert p_ext_n.returncode == 2

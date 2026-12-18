@@ -68,6 +68,36 @@ static inline std::string sanitize_seq(const std::string& s) {
     return out;
 }
 
+static inline std::string normalize_seq_keep_n(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+            case 'A': case 'a': out.push_back('A'); break;
+            case 'C': case 'c': out.push_back('C'); break;
+            case 'G': case 'g': out.push_back('G'); break;
+            case 'T': case 't': out.push_back('T'); break;
+            default: out.push_back('N'); break;
+        }
+    }
+    return out;
+}
+
+static inline std::string revcomp_keep_n(const std::string& s) {
+    std::string rc(s.size(), 'N');
+    size_t n = s.size();
+    for (size_t i = 0; i < n; ++i) {
+        switch (s[n - 1 - i]) {
+            case 'A': case 'a': rc[i] = 'T'; break;
+            case 'C': case 'c': rc[i] = 'G'; break;
+            case 'G': case 'g': rc[i] = 'C'; break;
+            case 'T': case 't': rc[i] = 'A'; break;
+            default: rc[i] = 'N'; break;
+        }
+    }
+    return rc;
+}
+
 // Deterministic 64-bit SplitMix hash
 static inline uint64_t splitmix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
@@ -303,10 +333,10 @@ static inline bool read_bam_zlib(const std::string& path, std::vector<std::pair<
         }
         // If aligned reverse-strand record, reverse-complement back to original read orientation
         if ((flag & 0x10u) != 0u && (flag & 0x4u) == 0u) {
-            seq = revcomp(seq);
+            seq = revcomp_keep_n(seq);
             std::reverse(qual.begin(), qual.end());
         }
-        out.emplace_back(sanitize_seq(seq), std::move(qual));
+        out.emplace_back(normalize_seq_keep_n(seq), std::move(qual));
     }
     int gz_err = Z_OK;
     gzerror(gz, &gz_err);
@@ -395,13 +425,13 @@ static inline bool read_fastq_file(const std::string& path, std::vector<std::pai
             if (!gz_readline(gz, p, buf)) break;
             if (!gz_readline(gz, q, buf)) break;
             if (s.empty()) continue;
-            s = sanitize_seq(s);
+            s = normalize_seq_keep_n(s);
             if (q.size() != s.size()) q.assign(s.size(), 'I');
             out.emplace_back(std::move(s), std::move(q));
         } else if (line[0] == '>') {
             // FASTA record (possibly multi-line)
             if (!seq.empty()) {
-                seq = sanitize_seq(seq);
+                seq = normalize_seq_keep_n(seq);
                 out.emplace_back(seq, std::string(seq.size(), 'I'));
                 seq.clear();
             }
@@ -409,7 +439,7 @@ static inline bool read_fastq_file(const std::string& path, std::vector<std::pai
                 if (line.empty()) continue;
                 if (line[0] == '>') {
                     if (!seq.empty()) {
-                        seq = sanitize_seq(seq);
+                        seq = normalize_seq_keep_n(seq);
                         out.emplace_back(seq, std::string(seq.size(), 'I'));
                         seq.clear();
                     }
@@ -418,7 +448,7 @@ static inline bool read_fastq_file(const std::string& path, std::vector<std::pai
                 }
             }
             if (!seq.empty()) {
-                seq = sanitize_seq(seq);
+                seq = normalize_seq_keep_n(seq);
                 out.emplace_back(seq, std::string(seq.size(), 'I'));
                 seq.clear();
             }
@@ -470,9 +500,10 @@ static inline std::vector<RawRead> load_canonical_reads(const std::string& fq1, 
     tmp.reserve(r1.size() + r2.size());
 
     auto add_one = [&](const std::string& s, const std::string& q, int orig_idx, int pair_idx) {
-        std::string rc = revcomp(s);
-        bool flip = (rc < s);
-        std::string cs = flip ? rc : s;
+        std::string sn = normalize_seq_keep_n(s);
+        std::string rc = revcomp_keep_n(sn);
+        bool flip = (rc < sn);
+        std::string cs = sanitize_seq(flip ? rc : sn);
         std::string cq = q;
         if (flip) std::reverse(cq.begin(), cq.end());
         TempRead tr;
