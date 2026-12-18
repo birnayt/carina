@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Sequence
 
 
 @dataclass
@@ -31,6 +31,7 @@ class AssemblyResult:
     stats: dict[str, Any] = field(default_factory=dict)
     hap1_fasta_path: Path | None = None
     hap2_fasta_path: Path | None = None
+    primary_fasta_path: Path | None = None
     trio_mode: str = "proband_only"
 
 
@@ -52,7 +53,6 @@ def find_or_build_core(force_rebuild: bool = False) -> Path:
     if cache_bin.is_file() and os.access(cache_bin, os.X_OK) and not force_rebuild:
         return cache_bin
 
-    # Compile from bundled C++20 source
     src_main = _pkg_dir() / "cpp" / "src" / "main.cpp"
     inc_dir = _pkg_dir() / "cpp" / "include"
     if not src_main.is_file():
@@ -106,12 +106,7 @@ def _fasta_stats(fasta_path: Path) -> tuple[int, int, int]:
 
 
 class CarinaAssembler:
-    """Zero-tuning, haplotype-resolved de novo genome assembler.
-
-    Unifies short reads (Illumina), PacBio HiFi, Oxford Nanopore (ONT),
-    unlabeled multi-technology hybrid read streams, and 0/1/2-parent trio/duo
-    hap-mer-phased diploid assembly under a single zero-flag core.
-    """
+    """Zero-tuning, haplotype-resolved de novo genome assembler."""
 
     def __init__(self, threads: int | None = None) -> None:
         self.threads = int(threads or min(16, os.cpu_count() or 4))
@@ -119,21 +114,31 @@ class CarinaAssembler:
 
     def assemble(
         self,
-        reads: str | os.PathLike[str],
+        reads: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
         out_fasta: str | os.PathLike[str],
         *,
         reads2: str | os.PathLike[str] | None = None,
         maternal: str | os.PathLike[str] | None = None,
         paternal: str | os.PathLike[str] | None = None,
+        out_primary: str | os.PathLike[str] | None = None,
         out_hap1: str | os.PathLike[str] | None = None,
         out_hap2: str | os.PathLike[str] | None = None,
+        hap1_yak: str | os.PathLike[str] | None = None,
+        hap2_yak: str | os.PathLike[str] | None = None,
+        tmp_dir: str | os.PathLike[str] | None = None,
+        external_mem: bool = False,
         out_gfa: str | os.PathLike[str] | None = None,
         out_stats: str | os.PathLike[str] | None = None,
     ) -> AssemblyResult:
-        """Assemble raw FASTQ/FASTA/uBAM reads into phased contigs (optional duo/trio hap-mer binning)."""
-        r1 = Path(reads)
-        if not r1.is_file():
-            raise FileNotFoundError(f"Input read file not found: {r1}")
+        """Assemble raw FASTQ/FASTA/uBAM reads into phased contigs."""
+        raw_items = [reads] if isinstance(reads, (str, os.PathLike)) else list(reads)
+        read_parts = [p.strip() for item in raw_items for p in str(item).split(",") if p.strip()]
+        if not read_parts:
+            raise FileNotFoundError("No input read files provided")
+        for rp in read_parts:
+            if not Path(rp).is_file():
+                raise FileNotFoundError(f"Input read file not found: {rp}")
+        r1 = ",".join(read_parts)
         r2 = Path(reads2) if reads2 is not None else None
         if r2 is not None and not r2.is_file():
             raise FileNotFoundError(f"Second paired-end read file not found: {r2}")
@@ -143,9 +148,14 @@ class CarinaAssembler:
         pat_p = Path(paternal) if paternal is not None else None
         if pat_p is not None and not pat_p.is_file():
             raise FileNotFoundError(f"Paternal read file not found: {pat_p}")
+        if (hap1_yak is None) != (hap2_yak is None):
+            raise ValueError("Both hap1_yak and hap2_yak must be provided together for Trio .yak mode")
 
         out_fa = Path(out_fasta)
         out_fa.parent.mkdir(parents=True, exist_ok=True)
+        pri_p = Path(out_primary) if out_primary is not None else None
+        if pri_p is not None:
+            pri_p.parent.mkdir(parents=True, exist_ok=True)
         h1_p = Path(out_hap1) if out_hap1 is not None else None
         if h1_p is not None:
             h1_p.parent.mkdir(parents=True, exist_ok=True)
@@ -183,10 +193,18 @@ class CarinaAssembler:
             cmd += ["--maternal", str(mat_p)]
         if pat_p is not None:
             cmd += ["--paternal", str(pat_p)]
+        if pri_p is not None:
+            cmd += ["--primary", str(pri_p)]
         if h1_p is not None:
             cmd += ["--out-hap1", str(h1_p)]
         if h2_p is not None:
             cmd += ["--out-hap2", str(h2_p)]
+        if hap1_yak is not None and hap2_yak is not None:
+            cmd += ["--hap1-yak", str(hap1_yak), "--hap2-yak", str(hap2_yak)]
+        if tmp_dir is not None:
+            cmd += ["--tmp-dir", str(tmp_dir)]
+        if external_mem:
+            cmd += ["--external-mem"]
         if gfa_p is not None:
             cmd += ["--gfa", str(gfa_p)]
 
@@ -221,32 +239,43 @@ class CarinaAssembler:
             stats=stats,
             hap1_fasta_path=h1_p,
             hap2_fasta_path=h2_p,
-            trio_mode=str(stats.get("trio_mode", "proband_only")),
+            primary_fasta_path=pri_p,
+            trio_mode=("full_trio" if stats.get("trio_mode") is True else ("proband_only" if stats.get("trio_mode") is False else str(stats.get("trio_mode", "full_trio" if hap1_yak is not None else "proband_only")))),
         )
 
 
 def assemble(
-    reads: str | os.PathLike[str],
+    reads: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
     out_fasta: str | os.PathLike[str],
     *,
     reads2: str | os.PathLike[str] | None = None,
     maternal: str | os.PathLike[str] | None = None,
     paternal: str | os.PathLike[str] | None = None,
+    out_primary: str | os.PathLike[str] | None = None,
     out_hap1: str | os.PathLike[str] | None = None,
     out_hap2: str | os.PathLike[str] | None = None,
+    hap1_yak: str | os.PathLike[str] | None = None,
+    hap2_yak: str | os.PathLike[str] | None = None,
+    tmp_dir: str | os.PathLike[str] | None = None,
+    external_mem: bool = False,
     out_gfa: str | os.PathLike[str] | None = None,
     out_stats: str | os.PathLike[str] | None = None,
     threads: int | None = None,
 ) -> AssemblyResult:
-    """One-call convenience wrapper for CARINA zero-tuning de novo & trio/duo assembly."""
+    """One-call convenience wrapper for CARINA zero-tuning de novo & trio assembly."""
     return CarinaAssembler(threads=threads).assemble(
         reads=reads,
         out_fasta=out_fasta,
         reads2=reads2,
         maternal=maternal,
         paternal=paternal,
+        out_primary=out_primary,
         out_hap1=out_hap1,
         out_hap2=out_hap2,
+        hap1_yak=hap1_yak,
+        hap2_yak=hap2_yak,
+        tmp_dir=tmp_dir,
+        external_mem=external_mem,
         out_gfa=out_gfa,
         out_stats=out_stats,
     )

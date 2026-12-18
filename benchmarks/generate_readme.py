@@ -2,7 +2,8 @@
 """Programmatically generate CARINA v0.3.0 README.md strictly from verified benchmarks/*.json (zero hand-typed numbers!)."""
 import json, math, os
 
-ROOT = "/work/genome-asm/carina_v030"
+import os
+ROOT = os.environ.get("CARINA_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 syn = json.load(open(f"{ROOT}/benchmarks/synthetic_14_canaries.json"))
 real = json.load(open(f"{ROOT}/benchmarks/real_dev_genomes.json"))
 blind = json.load(open(f"{ROOT}/benchmarks/blind_holdout_genomes.json"))

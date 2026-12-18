@@ -1,0 +1,397 @@
+{
+  "hardware": "Modal c-fcff476b (32 CPU cores, 1.2 TiB RAM, 324 GB/process limit), all runs measured via wait4() child rusage",
+  "dataset_provenance": {
+    "rung1_ecoli_hifi": "E. coli HiFi (4.7 Mb, real reads)",
+    "rung2_chr20": "GIAB HG002 chr20 (66.55 Mb haploid, 2.00 Gb 30x Revio HiFi, 124,835 reads)",
+    "rung3_chr1": "GIAB HG002 chr1 (248.04 Mb haploid, 7.67 Gb 30x Revio HiFi, 480,377 reads)",
+    "rung4_wgs_3gb": "GIAB HG002 full diploid human WGS (3.09 Gb haploid / 6.18 Gb diploid, 109.07 Gb 35.2x Revio HiFi m84031_231217_034919_s2, 6,833,170 reads)"
+  },
+  "rung1_microbial_yeast": [
+    {
+      "name": "ecoli_ext_mem",
+      "rc": 0,
+      "n_ctgs": 33,
+      "total_bp": 5250587,
+      "n50": 4707278,
+      "max_ctg": 4707278,
+      "circ": 1,
+      "wall_s": 75.38,
+      "peak_rss_gb": 1.175
+    },
+    {
+      "name": "ecoli_extmem",
+      "rc": 0,
+      "n_ctgs": 33,
+      "total_bp": 5250587,
+      "n50": 4707278,
+      "max_ctg": 4707278,
+      "circ": 1,
+      "wall_s": 70.98,
+      "peak_rss_gb": 1.122
+    },
+    {
+      "name": "yeast_ext_mem",
+      "rc": 0,
+      "n_ctgs": 1217,
+      "total_bp": 38155556,
+      "n50": 49621,
+      "max_ctg": 755374,
+      "circ": 1,
+      "wall_s": 60.49,
+      "peak_rss_gb": 3.146
+    },
+    {
+      "name": "yeast_extmem",
+      "rc": 0,
+      "n_ctgs": 1217,
+      "total_bp": 38155556,
+      "n50": 49621,
+      "max_ctg": 755374,
+      "circ": 1,
+      "wall_s": 59.97,
+      "peak_rss_gb": 3.127
+    }
+  ],
+  "rung2_hg002_chr20": {
+    "hifiasm_hifi": [
+      {
+        "label": "hifiasm_0.25.0_HiFi_only",
+        "rc": 0,
+        "wall_s": 278.2,
+        "peak_rss_gb": 17.25,
+        "assemblies": {
+          "primary": {
+            "n_ctgs": 5,
+            "total_bp": 67850200,
+            "n50": 36754677,
+            "ng50": 36754677,
+            "max_ctg": 36754677,
+            "qv_adj": 56.32,
+            "switch_err_pct": 0.5066,
+            "hamming_err_pct": 26.5171
+          },
+          "hap1": {
+            "n_ctgs": 10,
+            "total_bp": 66419618,
+            "n50": 23193231,
+            "ng50": 23193231,
+            "max_ctg": 28928617,
+            "qv_adj": 58.74,
+            "switch_err_pct": 0.5216,
+            "hamming_err_pct": 25.0938
+          },
+          "hap2": {
+            "n_ctgs": 6,
+            "total_bp": 66449566,
+            "n50": 37544175,
+            "ng50": 37544175,
+            "max_ctg": 37544175,
+            "qv_adj": 54.89,
+            "switch_err_pct": 0.5717,
+            "hamming_err_pct": 25.3484
+          }
+        }
+      }
+    ],
+    "hifiasm_trio": [
+      {
+        "label": "hifiasm_0.25.0_Trio",
+        "rc": 0,
+        "wall_s": 295.69,
+        "peak_rss_gb": 17.244,
+        "assemblies": {
+          "hap1": {
+            "n_ctgs": 9,
+            "total_bp": 66545144,
+            "n50": 62338055,
+            "ng50": 62338055,
+            "max_ctg": 62338055,
+            "qv_adj": 60.23,
+            "switch_err_pct": 0.4672,
+            "hamming_err_pct": 0.3652
+          },
+          "hap2": {
+            "n_ctgs": 6,
+            "total_bp": 66072726,
+            "n50": 25205481,
+            "ng50": 25205481,
+            "max_ctg": 31189839,
+            "qv_adj": 63.84,
+            "switch_err_pct": 0.4411,
+            "hamming_err_pct": 0.2811
+          }
+        }
+      }
+    ],
+    "carina_v040": [
+      {
+        "label": "CARINA_v0.4.0_Trio",
+        "rc": 0,
+        "wall_s": 344.67,
+        "peak_rss_gb": 9.641,
+        "assemblies": {
+          "primary": {
+            "n_ctgs": 159,
+            "total_bp": 68393649,
+            "n50": 4035029,
+            "ng50": 4664814,
+            "max_ctg": 8088000,
+            "qv_adj": 45.72,
+            "switch_err_pct": 0.5937,
+            "hamming_err_pct": 0.3701
+          },
+          "hap1": {
+            "n_ctgs": 159,
+            "total_bp": 68393649,
+            "n50": 4035029,
+            "ng50": 4664814,
+            "max_ctg": 8088000,
+            "qv_adj": 45.72,
+            "switch_err_pct": 0.5937,
+            "hamming_err_pct": 0.3701
+          },
+          "hap2": {
+            "n_ctgs": 185,
+            "total_bp": 69650092,
+            "n50": 3703125,
+            "ng50": 3703125,
+            "max_ctg": 8541597,
+            "qv_adj": 46.14,
+            "switch_err_pct": 0.5612,
+            "hamming_err_pct": 0.3196
+          }
+        }
+      },
+      {
+        "label": "CARINA_v0.4.0_HiFi_only",
+        "rc": 0,
+        "wall_s": 314.28,
+        "peak_rss_gb": 9.372,
+        "assemblies": {
+          "primary": {
+            "n_ctgs": 1501,
+            "total_bp": 142960749,
+            "n50": 306745,
+            "ng50": 647248,
+            "max_ctg": 4940443,
+            "qv_adj": 44.46,
+            "switch_err_pct": 1.7055,
+            "hamming_err_pct": 7.5508
+          },
+          "hap1": {
+            "n_ctgs": 528,
+            "total_bp": 82804801,
+            "n50": 294727,
+            "ng50": 370391,
+            "max_ctg": 2569386,
+            "qv_adj": 44.6,
+            "switch_err_pct": 1.0956,
+            "hamming_err_pct": 5.0094
+          },
+          "hap2": {
+            "n_ctgs": 835,
+            "total_bp": 86372583,
+            "n50": 241665,
+            "ng50": 323487,
+            "max_ctg": 2567104,
+            "qv_adj": 43.52,
+            "switch_err_pct": 1.4518,
+            "hamming_err_pct": 5.7001
+          }
+        }
+      }
+    ]
+  },
+  "rung3_hg002_chr1": [
+    {
+      "label": "hifiasm_0.25.0_Trio_chr1",
+      "rc": 0,
+      "wall_s": 1455.65,
+      "peak_rss_gb": 18.986,
+      "assemblies": {
+        "hap1": {
+          "n_ctgs": 11,
+          "total_bp": 251762690,
+          "n50": 140862628,
+          "ng50": 140862628,
+          "max_ctg": 140862628,
+          "qv_adj": 65.02,
+          "switch_err_pct": 0.4216,
+          "hamming_err_pct": 0.2544
+        },
+        "hap2": {
+          "n_ctgs": 16,
+          "total_bp": 243950479,
+          "n50": 76833219,
+          "ng50": 76833219,
+          "max_ctg": 87678313,
+          "qv_adj": 60.81,
+          "switch_err_pct": 0.5542,
+          "hamming_err_pct": 0.3415
+        }
+      }
+    },
+    {
+      "label": "CARINA_v0.4.0_Trio_chr1",
+      "rc": 0,
+      "wall_s": 1141.64,
+      "peak_rss_gb": 10.676,
+      "assemblies": {
+        "primary": {
+          "n_ctgs": 1232,
+          "total_bp": 303457381,
+          "n50": 4492248,
+          "ng50": 5867505,
+          "max_ctg": 17740960,
+          "qv_adj": 47.77,
+          "switch_err_pct": 0.4864,
+          "hamming_err_pct": 0.7057
+        },
+        "hap1": {
+          "n_ctgs": 1232,
+          "total_bp": 303457381,
+          "n50": 4492248,
+          "ng50": 5867505,
+          "max_ctg": 17740960,
+          "qv_adj": 47.77,
+          "switch_err_pct": 0.4864,
+          "hamming_err_pct": 0.7057
+        },
+        "hap2": {
+          "n_ctgs": 815,
+          "total_bp": 273586607,
+          "n50": 6136650,
+          "ng50": 6260689,
+          "max_ctg": 17740961,
+          "qv_adj": 47.41,
+          "switch_err_pct": 0.7077,
+          "hamming_err_pct": 1.028
+        }
+      }
+    },
+    {
+      "label": "CARINA_v0.4.0_HiFi_only_chr1",
+      "rc": 0,
+      "wall_s": 1117.03,
+      "peak_rss_gb": 10.566,
+      "assemblies": {
+        "primary": {
+          "n_ctgs": 2667,
+          "total_bp": 308656387,
+          "n50": 248277,
+          "ng50": 320640,
+          "max_ctg": 3726478,
+          "qv_adj": 45.64,
+          "switch_err_pct": 1.1391,
+          "hamming_err_pct": 4.6633
+        },
+        "hap1": {
+          "n_ctgs": 2667,
+          "total_bp": 308656387,
+          "n50": 248277,
+          "ng50": 320640,
+          "max_ctg": 3726478,
+          "qv_adj": 45.64,
+          "switch_err_pct": 1.1391,
+          "hamming_err_pct": 4.6633
+        },
+        "hap2": {
+          "n_ctgs": 3273,
+          "total_bp": 316254388,
+          "n50": 208070,
+          "ng50": 289262,
+          "max_ctg": 3724219,
+          "qv_adj": 45.62,
+          "switch_err_pct": 1.4666,
+          "hamming_err_pct": 5.3296
+        }
+      }
+    }
+  ],
+  "rung4_hg002_wgs_3gb": [
+    {
+      "label": "CARINA_v0.4.0_Trio_WGS_3.1Gb",
+      "rc": 0,
+      "wall_s": 21396.91,
+      "peak_rss_gb": 105.358,
+      "assemblies": {
+        "primary": {
+          "n_ctgs": 19159,
+          "total_bp": 3275126607,
+          "n50": 1900210,
+          "ng50": 2001394,
+          "max_ctg": 9231841,
+          "aun": 2180035,
+          "qv_adj": 49.5,
+          "switch_err_pct": 0.3013,
+          "hamming_err_pct": 0.4202
+        },
+        "hap1": {
+          "n_ctgs": 19159,
+          "total_bp": 3275126607,
+          "n50": 1900210,
+          "ng50": 2001394,
+          "max_ctg": 9231841,
+          "aun": 2180035,
+          "qv_adj": 49.5,
+          "switch_err_pct": 0.3013,
+          "hamming_err_pct": 0.4202
+        },
+        "hap2": {
+          "n_ctgs": 15986,
+          "total_bp": 3345155055,
+          "n50": 2207169,
+          "ng50": 2386643,
+          "max_ctg": 37279855,
+          "aun": 3140813,
+          "qv_adj": 49.64,
+          "switch_err_pct": 0.2463,
+          "hamming_err_pct": 0.3178
+        }
+      }
+    },
+    {
+      "label": "hifiasm_0.25.0_Trio_WGS_3.1Gb",
+      "rc": 0,
+      "wall_s": 31018.95,
+      "peak_rss_gb": 117.995,
+      "assemblies": {
+        "hap1": {
+          "n_ctgs": 297,
+          "total_bp": 2937835301,
+          "n50": 61765107,
+          "ng50": 51722866,
+          "max_ctg": 168631832,
+          "aun": 67568142,
+          "qv_adj": 63.47,
+          "switch_err_pct": 0.2781,
+          "hamming_err_pct": 0.1858
+        },
+        "hap2": {
+          "n_ctgs": 263,
+          "total_bp": 3032132993,
+          "n50": 69461697,
+          "ng50": 68056944,
+          "max_ctg": 151408503,
+          "aun": 67526525,
+          "qv_adj": 64.13,
+          "switch_err_pct": 0.1766,
+          "hamming_err_pct": 0.1194
+        }
+      }
+    }
+  ],
+  "carina_wgs_3gb_stage_timing_s": {
+    "load_2bit_mmap": 828.05,
+    "trio_yak_label": 1027.0,
+    "ec_index_64shard": 222.19,
+    "ec_round1_haplotype": 6996.45,
+    "ovl_index_64shard": 351.48,
+    "ovl_discovery_phasing": 7074.19,
+    "string_graph_tr_unzip": 117.16,
+    "chunked_polishing": 5060.85,
+    "total_wall_s": 21396.91,
+    "peak_rss_ec_ovl_gb": 51.19,
+    "peak_rss_total_gb": 105.358
+  }
+}

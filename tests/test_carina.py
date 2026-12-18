@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
@@ -728,3 +729,435 @@ def test_sparse_het_cluster_600kb_diploid_preserved(tmp_path: Path) -> None:
     _write_fq(fq, reads)
     res = assemble(fq, tmp_path / "dip_600k_2k.fa", threads=8)
     assert res.total_bp >= 1140000, f"600 kb sparse-het diploid collapsed second haplotype: total_bp={res.total_bp}"
+
+
+def _write_synthetic_yak(path: Path, seq: str, k: int = 31, pre: int = 10, cbits: int = 12, count: int = 6) -> None:
+    """Write a minimal valid YAK\2 binary k-mer database for unit testing Trio phasing."""
+    import struct
+    k_mask = (1 << (2 * k)) - 1
+    shift = (k - 1) * 2
+    bmask = (1 << pre) - 1
+    buckets: list[set[int]] = [set() for _ in range(1 << pre)]
+    lut = {"A": 0, "C": 1, "G": 2, "T": 3}
+
+    def yak_hash64(key: int) -> int:
+        key = (~key + (key << 21)) & k_mask
+        key = key ^ (key >> 24)
+        key = ((key + (key << 3)) + (key << 8)) & k_mask
+        key = key ^ (key >> 14)
+        key = ((key + (key << 2)) + (key << 4)) & k_mask
+        key = key ^ (key >> 28)
+        key = (key + (key << 31)) & k_mask
+        return key
+
+    xf = xr = l = 0
+    for ch in seq:
+        c = lut.get(ch, -1)
+        if c >= 0:
+            xf = ((xf << 2) | c) & k_mask
+            xr = (xr >> 2) | ((3 - c) << shift)
+            l += 1
+            if l >= k:
+                y = xf if xf < xr else xr
+                x = yak_hash64(y)
+                b = x & bmask
+                h_hi = x >> pre
+                buckets[b].add((h_hi << cbits) | count)
+        else:
+            xf = xr = l = 0
+
+    with open(path, "wb") as fp:
+        fp.write(b"YAK\x02")
+        fp.write(struct.pack("<III", k, pre, cbits))
+        for bkt in buckets:
+            arr = sorted(bkt)
+            fp.write(struct.pack("<II", 0, len(arr)))
+            if arr:
+                fp.write(struct.pack(f"<{len(arr)}Q", *arr))
+
+
+def test_extmem_null_noise_returns_zero_contigs_all_outputs(tmp_path: Path) -> None:
+    """External-memory engine emits zero contigs across all/primary/hap1/hap2 on random DNA noise."""
+    rng = np.random.default_rng(40401)
+    reads = [(f"n{i}", _rand_dna(rng, 2500), "I" * 2500) for i in range(120)]
+    fq = tmp_path / "ext_null.fq"
+    out_all, out_pri, out_h1, out_h2 = (
+        tmp_path / "all.fa", tmp_path / "pri.fa", tmp_path / "h1.fa", tmp_path / "h2.fa"
+    )
+    _write_fq(fq, reads)
+    res = assemble(
+        fq, out_all, out_primary=out_pri, out_hap1=out_h1, out_hap2=out_h2,
+        external_mem=True, threads=4,
+    )
+    assert res.n_contigs == 0 and res.total_bp == 0
+    assert out_pri.stat().st_size == 0
+    assert out_h1.stat().st_size == 0
+    assert out_h2.stat().st_size == 0
+
+
+def test_extmem_circular_haploid_and_bit_exact_invariance(tmp_path: Path) -> None:
+    """External-memory engine closes a 60 kb circular replicon bit-identically across input order, strand flips, and thread counts."""
+    rng = np.random.default_rng(40402)
+    genome = _rand_dna(rng, 60000)
+    reads = _sample_reads(rng, [genome], cov=30.0, rlen=8000, err=0.001, circular=True)
+    fq1, fq2 = tmp_path / "ext_c1.fq", tmp_path / "ext_c2.fq"
+    _write_fq(fq1, reads)
+    shuf = list(reads)
+    rng.shuffle(shuf)
+    shuf = [(n, _revcomp(s) if rng.random() < 0.5 else s, q) for n, s, q in shuf]
+    _write_fq(fq2, shuf)
+    fa1, fa2 = tmp_path / "ext_c1.fa", tmp_path / "ext_c2.fa"
+    gfa1, st1 = tmp_path / "ext_c1.gfa", tmp_path / "ext_c1.json"
+    res1 = assemble(fq1, fa1, out_gfa=gfa1, out_stats=st1, external_mem=True, threads=8)
+    assemble(fq2, fa2, external_mem=True, threads=2)
+    assert res1.n_contigs == 1 and res1.n_circular == 1
+    assert abs(res1.total_bp - len(genome)) <= 30
+    assert res1.stats["mode"] == "external_mem_sharded_wgs"
+    assert gfa1.exists() and "H\tVN:Z:1.0" in gfa1.read_text()
+    assert hashlib.sha256(fa1.read_bytes()).hexdigest() == hashlib.sha256(fa2.read_bytes()).hexdigest()
+
+
+def test_extmem_trio_diploid_exact_haplotypes(tmp_path: Path) -> None:
+    """Positive Trio .yak test: 150 kb 0.2%-het diploid resolves into two full-length phased haplotypes."""
+    rng = np.random.default_rng(40409)
+    h1 = _rand_dna(rng, 150000)
+    h2 = _mutate(rng, h1, snp_rate=0.002)
+    reads = _sample_reads(rng, [h1, h2], cov=18.0, rlen=12000, err=0.001, circular=False)
+    fq = tmp_path / "trio.fq"
+    _write_fq(fq, reads)
+    y1, y2 = tmp_path / "pat.yak", tmp_path / "mat.yak"
+    _write_synthetic_yak(y1, h1)
+    _write_synthetic_yak(y2, h2)
+    out_all, out_h1, out_h2, out_st = (
+        tmp_path / "all.fa", tmp_path / "h1.fa", tmp_path / "h2.fa", tmp_path / "st.json"
+    )
+    res = assemble(
+        fq, out_all, out_hap1=out_h1, out_hap2=out_h2, out_stats=out_st,
+        hap1_yak=y1, hap2_yak=y2, threads=4,
+    )
+    assert res.stats["trio_mode"] == "full_trio"
+    def _tot_len(p: Path) -> tuple[int, int]:
+        ls, cur = [], 0
+        for line in p.read_text().splitlines():
+            if line.startswith(">"):
+                if cur: ls.append(cur)
+                cur = 0
+            else:
+                cur += len(line.strip())
+        if cur: ls.append(cur)
+        return len(ls), sum(ls)
+    n1, l1 = _tot_len(out_h1)
+    n2, l2 = _tot_len(out_h2)
+    assert n1 == 1 and abs(l1 - 150000) <= 4000, f"Trio hap1 failed: n={n1} len={l1}"
+    assert n2 == 1 and abs(l2 - 150000) <= 4000, f"Trio hap2 failed: n={n2} len={l2}"
+    s1 = "".join(l.strip() for l in out_h1.read_text().splitlines() if not l.startswith(">"))
+    s2 = "".join(l.strip() for l in out_h2.read_text().splitlines() if not l.startswith(">"))
+    assert (s1[10000:20000] in h1 or _revcomp(s1[10000:20000]) in h1), "hap1 does not match h1!"
+    assert (s2[10000:20000] in h2 or _revcomp(s2[10000:20000]) in h2), "hap2 does not match h2!"
+
+
+def test_extmem_diploid_primary_hap1_hap2_outputs(tmp_path: Path) -> None:
+    """External-memory engine emits separated diploid primary, hap1, and hap2 FASTAs cleanly."""
+    rng = np.random.default_rng(40403)
+    h1 = _rand_dna(rng, 80000)
+    h2 = _mutate(rng, h1, snp_rate=0.005)
+    reads = _sample_reads(rng, [h1, h2], cov=20.0, rlen=10000, err=0.001, circular=False)
+    fq = tmp_path / "ext_dip.fq"
+    _write_fq(fq, reads)
+    out_all, out_pri, out_h1, out_h2 = (
+        tmp_path / "all.fa", tmp_path / "pri.fa", tmp_path / "h1.fa", tmp_path / "h2.fa"
+    )
+    res = assemble(
+        fq, out_all, out_primary=out_pri, out_hap1=out_h1, out_hap2=out_h2,
+        external_mem=True, threads=4,
+    )
+    assert res.n_contigs >= 2
+    assert out_pri.exists() and out_pri.stat().st_size >= 70000
+    assert out_h1.exists() and out_h1.stat().st_size >= 70000
+    assert out_h2.exists() and out_h2.stat().st_size >= 70000
+
+
+def test_extmem_multi_file_reads_comma_separated(tmp_path: Path) -> None:
+    """External-memory engine ingests comma-separated multi-file read inputs seamlessly."""
+    rng = np.random.default_rng(40404)
+    genome = _rand_dna(rng, 50000)
+    reads = _sample_reads(rng, [genome], cov=30.0, rlen=7000, err=0.001, circular=True)
+    mid = len(reads) // 2
+    fq_a, fq_b = tmp_path / "part_a.fq", tmp_path / "part_b.fq"
+    _write_fq(fq_a, reads[:mid])
+    _write_fq(fq_b, reads[mid:])
+    out_fa = tmp_path / "multi.fa"
+    res = assemble(f"{fq_a},{fq_b}", out_fa, external_mem=True, threads=4)
+    assert res.n_contigs == 1 and res.n_circular == 1
+    assert abs(res.total_bp - len(genome)) <= 30
+
+
+def test_extmem_invalid_or_single_trio_yak_fails_loudly(tmp_path: Path) -> None:
+    """Corrupt or single-parent Trio .yak arguments must fail non-zero loudly."""
+    core = CarinaAssembler(threads=2).core_bin
+    fq = tmp_path / "r.fq"
+    _write_fq(fq, [(f"r{i}", "ACGT" * 500, "I" * 2000) for i in range(10)])
+    bad_y1, bad_y2 = tmp_path / "bad1.yak", tmp_path / "bad2.yak"
+    bad_y1.write_bytes(b"NOT_A_YAK_FILE")
+    bad_y2.write_bytes(b"NOT_A_YAK_FILE")
+    p1 = subprocess.run(
+        [str(core), "--reads", str(fq), "--out", str(tmp_path / "o1.fa"),
+         "--hap1-yak", str(bad_y1), "--hap2-yak", str(bad_y2)],
+        capture_output=True,
+    )
+    assert p1.returncode != 0
+    p2 = subprocess.run(
+        [str(core), "--reads", str(fq), "--out", str(tmp_path / "o2.fa"),
+         "--hap1-yak", str(bad_y1)],
+        capture_output=True,
+    )
+    assert p2.returncode != 0
+
+
+def test_extmem_reads2_or_short_only_fails_loudly(tmp_path: Path) -> None:
+    """Unsupported --reads2+external-mem or short-read-only+--external-mem fail loudly."""
+    core = CarinaAssembler(threads=2).core_bin
+    fq_l = tmp_path / "l.fq"
+    fq_s = tmp_path / "s.fq"
+    _write_fq(fq_l, [(f"r{i}", "ACGT" * 500, "I" * 2000) for i in range(10)])
+    _write_fq(fq_s, [(f"s{i}", "ACGT" * 35, "I" * 140) for i in range(10)])
+    p1 = subprocess.run(
+        [str(core), "--reads", str(fq_l), "--reads2", str(fq_l),
+         "--out", str(tmp_path / "o1.fa"), "--external-mem"],
+        capture_output=True,
+    )
+    assert p1.returncode != 0
+    p2 = subprocess.run(
+        [str(core), "--reads", str(fq_s), "--out", str(tmp_path / "o2.fa"), "--external-mem"],
+        capture_output=True,
+    )
+    assert p2.returncode != 0
+    # In-memory path rejects --primary (external-memory-only output) rather than silently ignoring it
+    p3 = subprocess.run(
+        [str(core), "--reads", str(fq_l), "--out", str(tmp_path / "o3.fa"), "--primary", str(tmp_path / "pri.fa")],
+        capture_output=True,
+    )
+    assert p3.returncode != 0
+
+
+def test_extmem_unwritable_shard_dir_fails_loudly(tmp_path: Path) -> None:
+    """Index shard I/O failure under external-mem must exit non-zero rather than emitting empty contigs."""
+    core = CarinaAssembler(threads=2).core_bin
+    rng = np.random.default_rng(40411)
+    fq = tmp_path / "r.fq"
+    _write_fq(fq, [(f"r{i}", _rand_dna(rng, 2000), "I" * 2000) for i in range(20)])
+    bad_tmp = tmp_path / "blocked_tmp"
+    bad_tmp.mkdir()
+    # Create a directory colliding with the first shard filename to force fopen("wb") failure
+    (bad_tmp / "ec_idx_r0").mkdir()
+    (bad_tmp / "ec_idx_r0" / "rle_shard_00.bin").mkdir()
+    p = subprocess.run(
+        [str(core), "--reads", str(fq), "--out", str(tmp_path / "o.fa"),
+         "--tmp-dir", str(bad_tmp), "--external-mem"],
+        capture_output=True,
+    )
+    assert p.returncode != 0
+
+
+def test_extmem_truncated_gzip_fails_loudly(tmp_path: Path) -> None:
+    """Corrupt/truncated compressed reads fail loudly under --external-mem."""
+    import gzip
+    core = CarinaAssembler(threads=2).core_bin
+    gz_path = tmp_path / "ext_trunc.fq.gz"
+    raw = "".join(f"@r{i}\n" + ("ACGT" * 500) + "\n+\n" + ("I" * 2000) + "\n" for i in range(30))
+    comp = gzip.compress(raw.encode())
+    gz_path.write_bytes(comp[: len(comp) // 2])
+    p = subprocess.run(
+        [str(core), "--reads", str(gz_path), "--out", str(tmp_path / "o.fa"), "--external-mem"],
+        capture_output=True,
+    )
+    assert p.returncode != 0
+
+
+def test_v050_lchil_192_snps_coalescent_llr_and_ising_bp(tmp_path: Path) -> None:
+    """Verify LCHIL recovers all 192/192 trinucleotide SNPs with 0 HP-slip FP, exact coalescent LLR, and zero-leakage Ising BP."""
+    import shutil
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        pytest.skip("C++20 compiler unavailable")
+    inc = Path(__file__).resolve().parent.parent / "src" / "carina" / "cpp" / "include"
+    src = tmp_path / "check_v050.cpp"
+    exe = tmp_path / "check_v050"
+    src.write_text(
+        r'''
+#include "carina/common.hpp"
+#include "carina/carina_ext_ec_ovl.hpp"
+#include "carina/carina_ext_graph.hpp"
+#include <cassert>
+#include <cmath>
+#include <string>
+#include <vector>
+
+int main() {
+    using namespace carina;
+    const char* bases = "ACGT";
+    int rec = 0, exact = 0;
+    for (int x = 0; x < 4; ++x)
+      for (int y = 0; y < 4; ++y)
+        for (int z = 0; z < 4; ++z)
+          for (int yp = 0; yp < 4; ++yp) {
+            if (yp == y) continue;
+            char fl = bases[(x + 1) % 4], fr = bases[(z + 1) % 4];
+            std::string s1 = std::string("GCTAG") + fl + bases[x] + bases[y] + bases[z] + fr + "TCGAT";
+            std::string s2 = std::string("GCTAG") + fl + bases[x] + bases[yp] + bases[z] + fr + "TCGAT";
+            RLESeq r1 = rle_encode(s1), r2 = rle_encode(s2);
+            std::vector<uint32_t> cig; int nm = 0, ns = 0, ni = 0;
+            std::vector<int> dp; std::vector<uint8_t> bt;
+            assert(carina_ext::ext_banded_nw(r1.bases.data(), (int)r1.bases.size(),
+                                             r2.bases.data(), (int)r2.bases.size(), 8, cig, nm, ns, ni, dp, bt));
+            std::vector<int32_t> off1; compute_rle_raw_offsets(r1, off1);
+            std::vector<LchilDiff> diffs;
+            extract_lchil_from_cigar(r1, off1, r2, 0, 0, cig, 0, 0, 0, (int)r1.bases.size(), &diffs, nullptr);
+            if (diffs.size() == 1) {
+                ++rec;
+                if (diffs[0].raw_pos == 7 && diffs[0].ref_b == base2code(bases[y]) && diffs[0].alt_b == base2code(bases[yp]))
+                    ++exact;
+            }
+          }
+    assert(rec == 192 && exact == 192);
+
+    // Single-run homopolymer slip -> 0 false positives
+    RLESeq hr1 = rle_encode("GCTAGAAAAATCGAT"), hr2 = rle_encode("GCTAGAAAATCGAT");
+    std::vector<uint32_t> hc; int nm = 0, ns = 0, ni = 0; std::vector<int> dp; std::vector<uint8_t> bt;
+    carina_ext::ext_banded_nw(hr1.bases.data(), (int)hr1.bases.size(), hr2.bases.data(), (int)hr2.bases.size(), 8, hc, nm, ns, ni, dp, bt);
+    std::vector<int32_t> hoff; compute_rle_raw_offsets(hr1, hoff);
+    std::vector<LchilDiff> hdiffs;
+    extract_lchil_from_cigar(hr1, hoff, hr2, 0, 0, hc, 0, 0, 0, (int)hr1.bases.size(), &hdiffs, nullptr);
+    assert(hdiffs.empty());
+
+    // Exact without-replacement coalescent LLR
+    double e = 0.002;
+    assert(std::abs(coalescent_llr_biallelic(false, false, 2, 1, 1, e, e) - 5.51946) < 0.01);
+    assert(std::abs(coalescent_llr_biallelic(false, true,  2, 1, 1, e, e) + 5.51946) < 0.01);
+    assert(std::abs(coalescent_llr_biallelic(true,  true,  4, 3, 1, e, e) - 5.51747) < 0.01);
+    assert(std::abs(coalescent_llr_biallelic(false, false, 4, 3, 1, e, e) - 0.40346) < 0.01);
+
+    // Sparse Ising BP: zero leakage across J=0 edge, exact inversion across repulsive edge
+    auto b = solve_ising_bp(3, {10.0, 0.0, 0.0}, {{0, 1, 0.0f}, {0, 2, -20.0f}});
+    assert(std::abs(b[1]) < 1e-9);
+    assert(b[2] < -5.0);
+
+    // Exact RLE-walk base overlap stitching on homopolymer-rich sequence (where 1.333x fails)
+    std::string shared;
+    for (int i = 0; i < 40; ++i) shared += (i % 2 == 0) ? "AAAAACGT" : "TTTTTGCA";
+    std::string a = "CGTACGTACGTACGTA" + shared;
+    std::string c = shared + "GCTAGCTAGCTAGCTA";
+    int rle_ovl = (int)rle_encode(shared).bases.size();
+    assert(carina_ext::find_exact_base_overlap(a, c, rle_ovl) == (int)shared.size());
+    return 0;
+}
+''',
+        encoding="utf-8",
+    )
+    cmd = [cxx, "-O2", "-std=c++20", "-fopenmp", f"-I{inc}", str(src), "-o", str(exe), "-lz"]
+    prefix = Path(sys.prefix)
+    if (prefix / "include" / "zlib.h").is_file():
+        cmd += [f"-I{prefix / 'include'}", f"-L{prefix / 'lib'}", f"-Wl,-rpath,{prefix / 'lib'}"]
+    subprocess.run(cmd, check=True)
+    subprocess.run([str(exe)], check=True)
+
+
+def test_v050_trio_yak_subtract_before_filter(tmp_path: Path) -> None:
+    """Verify TrioYakFilter excludes k-mers present at c=1 in the opposite parent and filters high-copy repeats."""
+    import struct
+    core_dir = Path(__file__).resolve().parent.parent / "src" / "carina" / "cpp" / "include"
+    import shutil
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        pytest.skip("C++20 compiler unavailable")
+
+    def write_yak(path: Path, entries: dict[int, int], k: int = 15, pre: int = 4, cbits: int = 12) -> None:
+        bkts: list[list[int]] = [[] for _ in range(1 << pre)]
+        for h, cnt in entries.items():
+            bkts[h & ((1 << pre) - 1)].append(((h >> pre) << cbits) | cnt)
+        with path.open("wb") as f:
+            f.write(b"YAK\x02")
+            f.write(struct.pack("<III", k, pre, cbits))
+            for b in bkts:
+                f.write(struct.pack("<II", 0, len(b)))
+                for v in b:
+                    f.write(struct.pack("<Q", v))
+
+    # Build two synthetic yak DBs with median depth ~10 so min_cnt=2, max_cnt=40.
+    # Key 0x101: c1=10, c2=0  -> hap1 unique (kept)
+    # Key 0x102: c1=10, c2=1  -> shared dropout (must be EXCLUDED!)
+    # Key 0x103: c1=200, c2=0 -> high-copy repeat (must be EXCLUDED!)
+    # Key 0x104: c1=0, c2=10  -> hap2 unique (kept)
+    y1_e = {0x1000 + i: 10 for i in range(50)}
+    y2_e = {0x1000 + i: 10 for i in range(50)}
+    y1_e[0x101] = 10
+    y1_e[0x102] = 10; y2_e[0x102] = 1
+    y1_e[0x103] = 200
+    y2_e[0x104] = 10
+    p1, p2 = tmp_path / "p1.yak", tmp_path / "p2.yak"
+    write_yak(p1, y1_e)
+    write_yak(p2, y2_e)
+
+    src = tmp_path / "check_yak.cpp"
+    exe = tmp_path / "check_yak"
+    src.write_text(
+        f'''
+#include "carina/carina_ext_store.hpp"
+#include <cassert>
+int main() {{
+    carina_ext::TrioYakFilter tf;
+    assert(tf.load_trio_yaks("{p1}", "{p2}"));
+    assert(tf.n_hap1_kmers == 1);
+    assert(tf.n_hap2_kmers == 1);
+    return 0;
+}}
+''',
+        encoding="utf-8",
+    )
+    cmd = [cxx, "-O2", "-std=c++20", "-fopenmp", f"-I{core_dir}", str(src), "-o", str(exe), "-lz"]
+    prefix = Path(sys.prefix)
+    if (prefix / "include" / "zlib.h").is_file():
+        cmd += [f"-I{prefix / 'include'}", f"-L{prefix / 'lib'}", f"-Wl,-rpath,{prefix / 'lib'}"]
+    subprocess.run(cmd, check=True)
+    subprocess.run([str(exe)], check=True)
+
+
+def test_v050_routing_bam_mixed_multifile_and_trio_mode_vocab(tmp_path: Path) -> None:
+    """Verify BAM+--external-mem refusal, mixed short+long multi-file refusal (both orders), and unified trio_mode vocab."""
+    import zlib
+    core = str(CarinaAssembler(threads=2).core_bin)
+    rng = np.random.default_rng(50505)
+    g = _rand_dna(rng, 25000)
+    fq_long = tmp_path / "long.fq"
+    fq_short = tmp_path / "short.fq"
+    _write_fq(fq_long, _sample_reads(rng, [g], cov=15.0, rlen=3000, err=0.001, circular=True))
+    _write_fq(fq_short, [(f"s{i}", g[i * 100 : i * 100 + 150], "I" * 150) for i in range(40)])
+
+    buf = bytearray(b"BAM\x01" + struct.pack("<I", 0) + struct.pack("<i", 0))
+    rn = b"r0\x00"
+    seq = g[:1000]
+    nt16 = {"A": 1, "C": 2, "G": 4, "T": 8}
+    packed = bytearray((len(seq) + 1) // 2)
+    for idx_b, ch in enumerate(seq):
+        v = nt16.get(ch, 15)
+        packed[idx_b >> 1] |= (v << 4) if (idx_b & 1) == 0 else v
+    rec = struct.pack("<iiBBHHHiiii", -1, -1, len(rn), 0, 4680, 0, 4, len(seq), -1, -1, 0) + rn + bytes(packed) + (b"\x28" * len(seq))
+    buf += struct.pack("<I", len(rec)) + rec
+    def _bgzf(raw: bytes) -> bytes:
+        c = zlib.compressobj(6, zlib.DEFLATED, -15)
+        cd = c.compress(raw) + c.flush()
+        return struct.pack("<BBBBIBBHBBHH", 31, 139, 8, 4, 0, 0, 255, 6, 66, 67, 2, len(cd) + 25) + cd + struct.pack("<II", zlib.crc32(raw) & 0xFFFFFFFF, len(raw))
+    bam = tmp_path / "l.bam"
+    bam.write_bytes(_bgzf(bytes(buf)) + _bgzf(b""))
+
+    for cmd in (
+        [core, "--reads", str(bam), "--out", str(tmp_path / "o1.fa"), "--external-mem"],
+        [core, "--reads", f"{bam},{bam}", "--out", str(tmp_path / "o2.fa")],
+        [core, "--reads", f"{fq_long},{fq_short}", "--out", str(tmp_path / "o3.fa")],
+        [core, "--reads", f"{fq_short},{fq_long}", "--out", str(tmp_path / "o4.fa")],
+    ):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        assert r.returncode == 2, f"Expected exit 2 for {cmd}, got {r.returncode}: {r.stderr}"
+
+    res = assemble(fq_long, tmp_path / "ext_ok.fa", external_mem=True, threads=2)
+    assert res.trio_mode == "proband_only"

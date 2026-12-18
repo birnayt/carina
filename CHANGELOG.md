@@ -2,6 +2,16 @@
 
 All notable changes to CARINA. Numbers come from the README and release notes of each version.
 
+## v0.5.0 — 2026-12-17
+
+- **External-memory sharded WGS engine (`--external-mem`):** 64-shard 2-bit streaming store with optional parental `.yak` trio databases (`--hap1-yak`/`--hap2-yak`, `--primary`, `--hap1`/`--hap2`), selected explicitly via `--external-mem`, `--hap1-yak`/`--hap2-yak`, or comma-separated multi-file `--reads` (no automatic size switch; pass `--external-mem` for large single-file HiFi sets and concatenate multi-file ONT runs for the in-memory engine). Validated for HiFi long reads; BAM inputs and mixed short/long multi-file lists fail cleanly with exit code 2.
+- **LCHIL SNP lifting, coalescent LLR, cavity Ising BP, and insertion-complete polishing (ext-mem):** lifts 192/192 trinucleotide SNP classes out of homopolymers (`common.hpp`), applies exact without-replacement coalescent LLR and damped cavity Ising BP across compacted unitigs, and restores 197–258 bp of sparse insertion consensus edits.
+- **HG002 chr20:10–15 Mb (`--external-mem`, `benchmarks/v050_breakthrough.json`):** Trio switch error drops 2.6× (0.8517% → 0.3297%, matching/beating hifiasm 0.25.0's 0.38% / 0.47% on switch rate) and HiFi-only switch error drops 2.3× (1.0366% → 0.4449%), with raw yak QV up +0.30 to +1.18 across haplotypes. Trade-off: Trio emits 229 contigs (14.45 Mb, N50 141.9 / 123.3 kb) vs v0.4-ext's 161 contigs (14.08 Mb, 323.4 / 298.3 kb) and hifiasm's 3 contigs (10.14 Mb, 4.75 / 5.06 Mb N50).
+- **Zero in-memory regressions:** the default in-memory engine keeps v0.4.0's `bethe_potts_phase.hpp`, `carina_ec_poa.hpp`, and `carina_phased_graph.hpp` verbatim, remaining byte-for-byte identical to v0.4.0 across all single-sample and `--maternal`/`--paternal` trio runs.
+- **Community PR #1 + BAM hardening & unified `trio_mode`:** removes the 1,000-record BAM peek cap for order-independent mixed-length uBAM handling, validates BAM record geometry (`l_seq` vs `block_size`) during peek, and unifies `trio_mode` (`"full_trio"` / `"proband_only"`) across engines.
+- **Full 3.1-Gb HG002 WGS receipts (`benchmarks/hg002_wgs_3gb_scaling.json`, `figures/fig4_hg002_wgs_3gb.png`):** measured on the v0.4 external-memory engine (not yet re-run on v0.5.0): 5.94 h vs hifiasm 8.62 h (1.45× faster), 105.4 GB vs 118.0 GB peak RAM, switch 0.25%–0.30%, N50 1.90–2.21 Mb, QV 49.5–49.6.
+- **Verification:** 49/49 pytest passing, ASan/UBSan clean, `-Wall -Wextra -Werror` zero warnings, precompiled compiler-free platlib wheel verified.
+
 ## v0.4.0 — 2026-12-17
 
 - **Trio binning:** k = 31 parent-unique hap-mers label proband reads; three damped neighbor-propagation rounds plus junction and bridge locking spread the phase. Real GIAB HG002 chr20:10–15 Mb Hamming error drops from 26–29% (proband only) to 1.26% / 1.62%; on the chr20 CMRG region it reaches 7.53% / 1.22% (hifiasm trio: 17.20% / 2.40%). Illumina 2×150 parents give ≤ 1.1% mixing.

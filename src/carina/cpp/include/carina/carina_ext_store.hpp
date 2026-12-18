@@ -1,0 +1,737 @@
+#pragma once
+
+#include "carina/common.hpp"
+#include "carina/em_regime.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+#include <omp.h>
+
+namespace carina_ext {
+
+// Deterministic 128-bit sequence hash (8-byte word-at-a-time).
+static inline carina::Hash128 fast_hash_seq128(const std::string& s) {
+    const size_t n = s.size();
+    const uint8_t* p = (const uint8_t*)s.data();
+    uint64_t h1 = 0x243f6a8885a308d3ULL ^ (uint64_t)n;
+    uint64_t h2 = 0x13198a2e03707344ULL ^ ((uint64_t)n * 0x9e3779b97f4a7c15ULL);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h1 = carina::splitmix64(h1 ^ (w + i * 0x517cc1b727220a95ULL));
+        h2 = carina::splitmix64((h2 + w * 0x94d049bb133111ebULL) ^ (i << 3));
+    }
+    if (i < n) {
+        uint64_t w = 0;
+        std::memcpy(&w, p + i, n - i);
+        h1 = carina::splitmix64(h1 ^ (w + i * 0x517cc1b727220a95ULL));
+        h2 = carina::splitmix64((h2 + w * 0x94d049bb133111ebULL) ^ (i << 3));
+    }
+    return {h1, h2};
+}
+
+struct ReadMeta {
+    uint64_t byte_off = 0;
+    uint32_t len = 0;
+    uint32_t rle_len = 0;
+    float mean_q = 20.0f;
+    uint8_t regime = 0;
+    uint8_t flags = 0;      // bit 0: flipped_canon, bit 1: is_chimeric, bit 2: is_contained
+    uint8_t trio_hap = 0;   // 0 = ambig/none, 1 = hap1 (pat), 2 = hap2 (mat)
+    uint8_t _pad = 0;
+    carina::Hash128 h;
+};
+
+static inline uint8_t pack4_byte(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+    return (uint8_t)((b0 & 3u) | ((b1 & 3u) << 2) | ((b2 & 3u) << 4) | ((b3 & 3u) << 6));
+}
+
+// Pack sanitized DNA string into 2-bit bytes and count RLE length in one fast pass
+static inline uint32_t pack_dna_2bit(const std::string& seq, std::vector<uint8_t>& out_bytes) {
+    const uint32_t len = (uint32_t)seq.size();
+    const uint64_t nbytes = ((uint64_t)len + 3ULL) >> 2;
+    out_bytes.resize((size_t)nbytes);
+    uint32_t rle_len = 0;
+    char prev_c = 0;
+    uint64_t bi = 0;
+    uint32_t i = 0;
+    const char* s = seq.data();
+    for (; i + 3 < len; i += 4) {
+        char c0 = s[i], c1 = s[i + 1], c2 = s[i + 2], c3 = s[i + 3];
+        if (c0 != prev_c) { ++rle_len; prev_c = c0; }
+        if (c1 != prev_c) { ++rle_len; prev_c = c1; }
+        if (c2 != prev_c) { ++rle_len; prev_c = c2; }
+        if (c3 != prev_c) { ++rle_len; prev_c = c3; }
+        out_bytes[bi++] = pack4_byte(
+            carina::base2code(c0), carina::base2code(c1),
+            carina::base2code(c2), carina::base2code(c3));
+    }
+    if (i < len) {
+        uint8_t v = 0;
+        for (uint32_t k = 0; i + k < len; ++k) {
+            char ck = s[i + k];
+            if (ck != prev_c) { ++rle_len; prev_c = ck; }
+            v |= (uint8_t)(carina::base2code(ck) << (2 * k));
+        }
+        out_bytes[bi++] = v;
+    }
+    return rle_len;
+}
+
+class PackedReadStore {
+public:
+    std::vector<ReadMeta> meta;
+    uint64_t total_raw_bases = 0;
+    uint64_t total_rle_bases = 0;
+
+    PackedReadStore() = default;
+    ~PackedReadStore() { close_mapping(); }
+    PackedReadStore(const PackedReadStore&) = delete;
+    PackedReadStore& operator=(const PackedReadStore&) = delete;
+    PackedReadStore(PackedReadStore&& o) noexcept { move_from(std::move(o)); }
+    PackedReadStore& operator=(PackedReadStore&& o) noexcept {
+        if (this != &o) { close_mapping(); move_from(std::move(o)); }
+        return *this;
+    }
+
+    size_t size() const { return meta.size(); }
+    bool empty() const { return meta.empty(); }
+
+    void close_mapping() {
+        if (mmap_ptr_ && mmap_ptr_ != MAP_FAILED && mmap_size_ > 0) {
+            munmap((void*)mmap_ptr_, mmap_size_);
+        }
+        mmap_ptr_ = nullptr;
+        mmap_size_ = 0;
+        if (fd_ >= 0) { close(fd_); fd_ = -1; }
+        if (owns_file_ && !backing_path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(backing_path_, ec);
+            backing_path_.clear();
+        }
+    }
+
+    bool open_for_write(const std::string& path, bool remove_on_destroy = true) {
+        close_mapping();
+        backing_path_ = path;
+        owns_file_ = remove_on_destroy;
+        wfp_ = std::fopen(path.c_str(), "wb");
+        if (!wfp_) return false;
+        wbuf_.resize(4 << 20);
+        std::setvbuf(wfp_, wbuf_.data(), _IOFBF, wbuf_.size());
+        cur_byte_off_ = 0;
+        meta.clear();
+        total_raw_bases = 0;
+        total_rle_bases = 0;
+        return true;
+    }
+
+    uint32_t append_packed(const uint8_t* packed_bytes, size_t nbytes,
+                           uint32_t len, uint32_t rle_len, float mean_q, uint8_t regime,
+                           bool flipped_canon, const carina::Hash128& h, uint8_t trio_hap = 0) {
+        if (nbytes > 0) {
+            if (std::fwrite(packed_bytes, 1, nbytes, wfp_) != nbytes) {
+                throw std::runtime_error("PackedReadStore: disk write failed on " + backing_path_);
+            }
+        }
+        ReadMeta rm;
+        rm.byte_off = cur_byte_off_;
+        rm.len = len;
+        rm.rle_len = rle_len;
+        rm.mean_q = mean_q;
+        rm.regime = regime;
+        rm.flags = flipped_canon ? 1u : 0u;
+        rm.trio_hap = trio_hap;
+        rm.h = h;
+        uint32_t idx = (uint32_t)meta.size();
+        meta.push_back(rm);
+        cur_byte_off_ += nbytes;
+        total_raw_bases += len;
+        total_rle_bases += rle_len;
+        return idx;
+    }
+
+    uint32_t append_seq(const std::string& seq, float mean_q, uint8_t regime,
+                        bool flipped_canon, const carina::Hash128& h, uint8_t trio_hap = 0) {
+        uint32_t rle_len = pack_dna_2bit(seq, pack_tmp_);
+        return append_packed(pack_tmp_.data(), pack_tmp_.size(),
+                             (uint32_t)seq.size(), rle_len, mean_q, regime, flipped_canon, h, trio_hap);
+    }
+
+    bool finalize_and_mmap(bool sort_canonical = true) {
+        if (wfp_) {
+            bool ok_fl = (std::fflush(wfp_) == 0);
+            bool ok_cl = (std::fclose(wfp_) == 0);
+            wfp_ = nullptr;
+            if (!ok_fl || !ok_cl) return false;
+        }
+        wbuf_.clear(); wbuf_.shrink_to_fit();
+        pack_tmp_.clear(); pack_tmp_.shrink_to_fit();
+
+        if (sort_canonical && !meta.empty()) {
+            std::sort(meta.begin(), meta.end(), [](const ReadMeta& a, const ReadMeta& b) {
+                if (!(a.h == b.h)) return a.h < b.h;
+                if (a.len != b.len) return a.len < b.len;
+                return a.byte_off < b.byte_off;
+            });
+        }
+        if (cur_byte_off_ == 0) { mmap_ptr_ = nullptr; mmap_size_ = 0; return true; }
+
+        fd_ = ::open(backing_path_.c_str(), O_RDONLY);
+        if (fd_ < 0) return false;
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0 || (uint64_t)st.st_size != cur_byte_off_) {
+            ::close(fd_); fd_ = -1; return false;
+        }
+        mmap_size_ = (size_t)st.st_size;
+        mmap_ptr_ = (const uint8_t*)::mmap(nullptr, mmap_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (mmap_ptr_ == MAP_FAILED) { mmap_ptr_ = nullptr; ::close(fd_); fd_ = -1; return false; }
+        ::madvise((void*)mmap_ptr_, mmap_size_, MADV_RANDOM);
+        return true;
+    }
+
+    bool clone_to(const std::string& dst_path, PackedReadStore& dst, bool remove_on_destroy = true) const {
+        dst.close_mapping();
+        if (!backing_path_.empty() && std::filesystem::exists(backing_path_)) {
+            std::filesystem::copy_file(backing_path_, dst_path, std::filesystem::copy_options::overwrite_existing);
+        } else {
+            FILE* fp = std::fopen(dst_path.c_str(), "wb");
+            if (!fp) return false;
+            std::fclose(fp);
+        }
+        dst.backing_path_ = dst_path;
+        dst.owns_file_ = remove_on_destroy;
+        dst.meta = meta;
+        dst.total_raw_bases = total_raw_bases;
+        dst.total_rle_bases = total_rle_bases;
+        dst.cur_byte_off_ = cur_byte_off_;
+        return dst.finalize_and_mmap(false);
+    }
+
+    void decode_seq(uint32_t rid, std::string& out) const {
+        const auto& rm = meta[rid];
+        uint32_t len = rm.len;
+        out.resize(len);
+        if (len == 0) return;
+        const uint8_t* p = mmap_ptr_ + rm.byte_off;
+        static constexpr char LUT[4] = {'A', 'C', 'G', 'T'};
+        char* dst = out.data();
+        uint32_t i = 0;
+        for (; i + 3 < len; i += 4) {
+            uint8_t b = p[i >> 2];
+            dst[i]     = LUT[b & 3u];
+            dst[i + 1] = LUT[(b >> 2) & 3u];
+            dst[i + 2] = LUT[(b >> 4) & 3u];
+            dst[i + 3] = LUT[(b >> 6) & 3u];
+        }
+        for (; i < len; ++i) dst[i] = LUT[(p[i >> 2] >> ((i & 3u) << 1)) & 3u];
+    }
+
+    void decode_seq_rc(uint32_t rid, std::string& out) const {
+        const auto& rm = meta[rid];
+        uint32_t len = rm.len;
+        out.resize(len);
+        if (len == 0) return;
+        const uint8_t* p = mmap_ptr_ + rm.byte_off;
+        static constexpr char CLUT[4] = {'T', 'G', 'C', 'A'};
+        char* dst = out.data();
+        for (uint32_t i = 0; i < len; ++i) {
+            uint32_t src = len - 1 - i;
+            dst[i] = CLUT[(p[src >> 2] >> ((src & 3u) << 1)) & 3u];
+        }
+    }
+
+    void decode_rle(uint32_t rid, carina::RLESeq& out) const {
+        const auto& rm = meta[rid];
+        uint32_t len = rm.len;
+        out.raw_len = (int)len;
+        out.bases.clear(); out.runs.clear();
+        if (len == 0) return;
+        out.bases.reserve(rm.rle_len + 4);
+        out.runs.reserve(rm.rle_len + 4);
+        const uint8_t* p = mmap_ptr_ + rm.byte_off;
+        static constexpr char LUT[4] = {'A', 'C', 'G', 'T'};
+        uint8_t cur = p[0] & 3u;
+        uint32_t cnt = 1;
+        for (uint32_t i = 1; i < len; ++i) {
+            uint8_t b = (p[i >> 2] >> ((i & 3u) << 1)) & 3u;
+            if (b == cur && cnt < 65000u) ++cnt;
+            else { out.bases.push_back(LUT[cur]); out.runs.push_back((uint16_t)cnt); cur = b; cnt = 1; }
+        }
+        out.bases.push_back(LUT[cur]);
+        out.runs.push_back((uint16_t)cnt);
+    }
+
+    void decode_rle_rc(uint32_t rid, carina::RLESeq& out) const {
+        const auto& rm = meta[rid];
+        uint32_t len = rm.len;
+        out.raw_len = (int)len;
+        out.bases.clear(); out.runs.clear();
+        if (len == 0) return;
+        out.bases.reserve(rm.rle_len + 4);
+        out.runs.reserve(rm.rle_len + 4);
+        const uint8_t* p = mmap_ptr_ + rm.byte_off;
+        static constexpr char CLUT[4] = {'T', 'G', 'C', 'A'};
+        uint32_t last = len - 1;
+        uint8_t cur = (p[last >> 2] >> ((last & 3u) << 1)) & 3u;
+        uint32_t cnt = 1;
+        for (uint32_t i = 1; i < len; ++i) {
+            uint32_t idx = last - i;
+            uint8_t b = (p[idx >> 2] >> ((idx & 3u) << 1)) & 3u;
+            if (b == cur && cnt < 65000u) ++cnt;
+            else { out.bases.push_back(CLUT[cur]); out.runs.push_back((uint16_t)cnt); cur = b; cnt = 1; }
+        }
+        out.bases.push_back(CLUT[cur]);
+        out.runs.push_back((uint16_t)cnt);
+    }
+
+    void release_page_cache() const {
+        if (mmap_ptr_ && mmap_size_ > 0) {
+            ::madvise((void*)mmap_ptr_, mmap_size_, MADV_DONTNEED);
+        }
+    }
+
+    bool is_flipped(uint32_t rid) const { return (meta[rid].flags & 1u) != 0; }
+    bool is_chimeric(uint32_t rid) const { return (meta[rid].flags & 2u) != 0; }
+    bool is_contained(uint32_t rid) const { return (meta[rid].flags & 4u) != 0; }
+
+private:
+    std::string backing_path_;
+    bool owns_file_ = true;
+    FILE* wfp_ = nullptr;
+    std::vector<char> wbuf_;
+    std::vector<uint8_t> pack_tmp_;
+    uint64_t cur_byte_off_ = 0;
+    int fd_ = -1;
+    const uint8_t* mmap_ptr_ = nullptr;
+    size_t mmap_size_ = 0;
+
+    void move_from(PackedReadStore&& o) noexcept {
+        meta = std::move(o.meta);
+        total_raw_bases = o.total_raw_bases;
+        total_rle_bases = o.total_rle_bases;
+        backing_path_ = std::move(o.backing_path_);
+        owns_file_ = o.owns_file_;
+        wfp_ = o.wfp_; o.wfp_ = nullptr;
+        cur_byte_off_ = o.cur_byte_off_;
+        fd_ = o.fd_; o.fd_ = -1;
+        mmap_ptr_ = o.mmap_ptr_; o.mmap_ptr_ = nullptr;
+        mmap_size_ = o.mmap_size_; o.mmap_size_ = 0;
+        o.owns_file_ = false;
+    }
+};
+
+// =============================================================================
+// Parallel Batch Streaming FASTQ/FASTA(.gz) Loader
+// =============================================================================
+static inline bool stream_load_packed_reads(
+    const std::vector<std::string>& paths,
+    const std::string& backing_2bit_path,
+    PackedReadStore& store,
+    carina::RegimeMixture& mix_out,
+    int n_threads = 16
+) {
+    if (!store.open_for_write(backing_2bit_path, true)) {
+        std::cerr << "[ERROR] Cannot open 2-bit store backing file: " << backing_2bit_path << "\n";
+        return false;
+    }
+
+    struct RawRecIn { std::string seq; std::string qual; };
+    struct PackedRecOut {
+        std::vector<uint8_t> packed;
+        uint32_t len = 0;
+        uint32_t rle_len = 0;
+        float mean_q = 20.0f;
+        bool flipped = false;
+        carina::Hash128 h;
+    };
+    const size_t BATCH_SZ = 8192;
+    std::vector<RawRecIn> batch_in;
+    batch_in.reserve(BATCH_SZ);
+    std::vector<PackedRecOut> batch_out;
+
+    auto flush_batch = [&]() {
+        if (batch_in.empty()) return;
+        const size_t B = batch_in.size();
+        batch_out.resize(B);
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 64)
+        for (size_t i = 0; i < B; ++i) {
+            std::string s = carina::sanitize_seq(batch_in[i].seq);
+            float mq = batch_in[i].qual.empty() ? 20.0f : (float)carina::compute_mean_q(batch_in[i].qual);
+            std::string rc = carina::revcomp(s);
+            bool flipped = false;
+            if (rc < s) { s.swap(rc); flipped = true; }
+            PackedRecOut pr;
+            pr.len = (uint32_t)s.size();
+            pr.mean_q = mq;
+            pr.flipped = flipped;
+            pr.h = fast_hash_seq128(s);
+            pr.rle_len = pack_dna_2bit(s, pr.packed);
+            batch_out[i] = std::move(pr);
+        }
+        for (size_t i = 0; i < B; ++i) {
+            const auto& pr = batch_out[i];
+            store.append_packed(pr.packed.data(), pr.packed.size(),
+                                pr.len, pr.rle_len, pr.mean_q, 0, pr.flipped, pr.h, 0);
+        }
+        batch_in.clear();
+    };
+
+    std::vector<char> buf(65536);
+    std::string line, seq, plus, qual;
+
+    for (const auto& path : paths) {
+        if (path.empty()) continue;
+        gzFile gz = gzopen(path.c_str(), "rb");
+        if (!gz) {
+            std::cerr << "[ERROR] Cannot open input read file: " << path << "\n";
+            return false;
+        }
+        gzbuffer(gz, 4 << 20);
+        seq.clear();
+        bool trunc_rec = false;
+        while (carina::gz_readline(gz, line, buf)) {
+            if (line.empty()) continue;
+            if (line[0] == '@') {
+                if (!carina::gz_readline(gz, seq, buf) ||
+                    !carina::gz_readline(gz, plus, buf) ||
+                    !carina::gz_readline(gz, qual, buf)) {
+                    trunc_rec = true;
+                    break;
+                }
+                if (!seq.empty()) {
+                    batch_in.push_back({std::move(seq), std::move(qual)});
+                    if (batch_in.size() >= BATCH_SZ) flush_batch();
+                }
+            } else if (line[0] == '>') {
+                if (!seq.empty()) {
+                    batch_in.push_back({std::move(seq), ""});
+                    seq.clear();
+                    if (batch_in.size() >= BATCH_SZ) flush_batch();
+                }
+                while (carina::gz_readline(gz, line, buf)) {
+                    if (line.empty()) continue;
+                    if (line[0] == '>') {
+                        if (!seq.empty()) {
+                            batch_in.push_back({std::move(seq), ""});
+                            seq.clear();
+                            if (batch_in.size() >= BATCH_SZ) flush_batch();
+                        }
+                    } else {
+                        seq += line;
+                    }
+                }
+                if (!seq.empty()) {
+                    batch_in.push_back({std::move(seq), ""});
+                    seq.clear();
+                }
+                break;
+            }
+        }
+        flush_batch();
+        int gz_err = Z_OK;
+        gzerror(gz, &gz_err);
+        bool eof_ok = (gzeof(gz) != 0) && (gz_err == Z_OK || gz_err == Z_STREAM_END);
+        int close_rc = gzclose(gz);
+        if (trunc_rec || !eof_ok || close_rc != Z_OK) {
+            std::cerr << "[ERROR] Corrupt or truncated input: " << path << "\n";
+            return false;
+        }
+    }
+
+    if (!store.finalize_and_mmap(true)) {
+        std::cerr << "[ERROR] Failed to finalize & mmap PackedReadStore\n";
+        return false;
+    }
+
+    mix_out = carina::RegimeMixture{};
+    const size_t N = store.size();
+    if (N == 0) return true;
+
+    const size_t max_samp = 50000;
+    const size_t step = std::max<size_t>(1, N / max_samp);
+    std::vector<carina::RawRead> samp;
+    samp.reserve(std::min(N, max_samp + 2));
+    for (size_t i = 0; i < N; i += step) {
+        carina::RawRead rr;
+        rr.seq.resize(store.meta[i].len, 'A');
+        rr.mean_q = (double)store.meta[i].mean_q;
+        samp.push_back(std::move(rr));
+    }
+    mix_out = carina::fit_regime_mixture(samp);
+    if (mix_out.M <= 1) {
+        for (size_t i = 0; i < N; ++i) store.meta[i].regime = 0;
+        if (!mix_out.regimes.empty()) mix_out.regimes[0].count = (int)std::min<size_t>(N, 2000000000ULL);
+    } else {
+        std::vector<int64_t> rcnt(mix_out.M, 0);
+        for (size_t i = 0; i < N; ++i) {
+            double ll = std::log10((double)std::max<uint32_t>(1u, store.meta[i].len));
+            double q = (double)store.meta[i].mean_q;
+            int best_m = 0;
+            double best_s = -1e300;
+            for (int m = 0; m < mix_out.M; ++m) {
+                const auto& rp = mix_out.regimes[m];
+                double sl = std::max(0.05, rp.std_log_len);
+                double sq = std::max(1.0, rp.std_q);
+                double dl = (ll - rp.mean_log_len) / sl;
+                double dq = (q - rp.mean_q) / sq;
+                double sc = std::log(std::max(1e-6, rp.pi)) - 0.5 * (dl * dl + dq * dq) - std::log(sl * sq);
+                if (sc > best_s) { best_s = sc; best_m = m; }
+            }
+            store.meta[i].regime = (uint8_t)best_m;
+            rcnt[best_m]++;
+        }
+        for (int m = 0; m < mix_out.M; ++m) {
+            mix_out.regimes[m].count = (int)std::min<int64_t>(rcnt[m], 2000000000LL);
+        }
+    }
+    return true;
+}
+
+// =============================================================================
+// Streaming Parental Trio .yak Hap-Mer Filter (YAK\2 Binary Format)
+// - Reads `yak count` binary files bucket-by-bucket (1 << pre buckets)
+// - Retains parent-specific unique k-mers re-indexed into 65,536 sorted buckets
+// - Derives min_cnt per parental file from that file's full count histogram
+// =============================================================================
+class TrioYakFilter {
+public:
+    static constexpr int FAST_BITS = 16;
+    static constexpr size_t FAST_BKTS = 1ULL << FAST_BITS;
+    static constexpr uint64_t FAST_MASK = FAST_BKTS - 1ULL;
+
+    bool active = false;
+    int k = 31;
+    uint64_t k_mask = 0;
+    uint64_t n_hap1_kmers = 0;
+    uint64_t n_hap2_kmers = 0;
+
+    // For each of 65,536 buckets: sorted entries ((x >> 16) << 1) | hap_bit
+    std::vector<std::vector<uint64_t>> fbuckets;
+
+    static inline uint64_t yak_hash64(uint64_t key, uint64_t mask) {
+        key = (~key + (key << 21)) & mask;
+        key = key ^ (key >> 24);
+        key = ((key + (key << 3)) + (key << 8)) & mask;
+        key = key ^ (key >> 14);
+        key = ((key + (key << 2)) + (key << 4)) & mask;
+        key = key ^ (key >> 28);
+        key = (key + (key << 31)) & mask;
+        return key;
+    }
+
+    // Derive singleton-noise floor and high-copy repeat ceiling from the full multiplicity
+    // histogram of one YAK\2 file (occurrence-mass median).
+    static std::pair<int, int> calibrate_yak_bounds(const std::string& path, size_t n_bkt, int cbits) {
+        const uint64_t cmask = (1ULL << cbits) - 1ULL;
+        const int max_possible = (int)std::min<uint64_t>(cmask, 0x7FFFFFFFULL);
+        FILE* fp = std::fopen(path.c_str(), "rb");
+        if (!fp) return {1, max_possible};
+        if (std::fseek(fp, 16, SEEK_SET) != 0) { std::fclose(fp); return {1, max_possible}; }
+        constexpr size_t HIST_MAX = 4096;
+        std::vector<uint64_t> hist_mass(HIST_MAX, 0);
+        uint64_t total_mass = 0, ge5_mass = 0;
+        std::vector<uint64_t> buf;
+        for (size_t b = 0; b < n_bkt; ++b) {
+            uint32_t hdr[2];
+            if (std::fread(hdr, 4, 2, fp) != 2) { std::fclose(fp); return {1, max_possible}; }
+            buf.resize(hdr[1]);
+            if (hdr[1] > 0 && std::fread(buf.data(), 8, hdr[1], fp) != hdr[1]) { std::fclose(fp); return {1, max_possible}; }
+            for (uint64_t raw : buf) {
+                uint64_t c = raw & cmask;
+                if (c > 0) {
+                    total_mass += c;
+                    if (c >= 5) ge5_mass += c;
+                    size_t bi = (size_t)std::min<uint64_t>(c, HIST_MAX - 1);
+                    hist_mass[bi] += c;
+                }
+            }
+        }
+        std::fclose(fp);
+        int min_cnt = (total_mass > 0 && ge5_mass * 2 >= total_mass) ? 2 : 1;
+        uint64_t solid_mass = 0;
+        for (size_t c = (size_t)min_cnt; c < HIST_MAX; ++c) solid_mass += hist_mass[c];
+        int med_c = min_cnt;
+        uint64_t acc = 0;
+        for (size_t c = (size_t)min_cnt; c < HIST_MAX; ++c) {
+            acc += hist_mass[c];
+            if (acc * 2 >= solid_mass) { med_c = (int)c; break; }
+        }
+        int max_cnt = (med_c >= 4) ? std::min(max_possible, std::max(16, 4 * med_c)) : max_possible;
+        return {min_cnt, max_cnt};
+    }
+
+    bool load_trio_yaks(const std::string& hap1_yak_path, const std::string& hap2_yak_path) {
+        FILE* f1 = std::fopen(hap1_yak_path.c_str(), "rb");
+        FILE* f2 = std::fopen(hap2_yak_path.c_str(), "rb");
+        if (!f1 || !f2) {
+            if (f1) std::fclose(f1);
+            if (f2) std::fclose(f2);
+            std::cerr << "[ERROR] Cannot open Trio yak files: " << hap1_yak_path << " / " << hap2_yak_path << "\n";
+            return false;
+        }
+        char m1[4], m2[4];
+        uint32_t h1[3], h2[3];
+        if (std::fread(m1, 1, 4, f1) != 4 || std::fread(m2, 1, 4, f2) != 4 ||
+            std::memcmp(m1, "YAK\2", 4) != 0 || std::memcmp(m2, "YAK\2", 4) != 0 ||
+            std::fread(h1, 4, 3, f1) != 3 || std::fread(h2, 4, 3, f2) != 3 ||
+            h1[0] != h2[0] || h1[1] != h2[1] || h1[2] != h2[2] ||
+            h1[0] < 1 || h1[0] > 31 || h1[1] > 20 || h1[2] < 1 || h1[2] > 32) {
+            std::fclose(f1); std::fclose(f2);
+            std::cerr << "[ERROR] Invalid or mismatched YAK\\2 binary files\n";
+            return false;
+        }
+        k = (int)h1[0];
+        const int pre = (int)h1[1];
+        const int cbits = (int)h1[2];
+        const uint64_t cmask = (1ULL << cbits) - 1ULL;
+        k_mask = (1ULL << (2 * k)) - 1ULL;
+        const size_t n_bkt = (size_t)1ULL << pre;
+
+        auto [min_cnt1, max_cnt1] = calibrate_yak_bounds(hap1_yak_path, n_bkt, cbits);
+        auto [min_cnt2, max_cnt2] = calibrate_yak_bounds(hap2_yak_path, n_bkt, cbits);
+
+        fbuckets.assign(FAST_BKTS, {});
+        n_hap1_kmers = 0;
+        n_hap2_kmers = 0;
+
+        std::vector<uint64_t> v1, v2;
+        for (size_t b = 0; b < n_bkt; ++b) {
+            uint32_t hdr1[2], hdr2[2];
+            if (std::fread(hdr1, 4, 2, f1) != 2 || std::fread(hdr2, 4, 2, f2) != 2) {
+                std::fclose(f1); std::fclose(f2); return false;
+            }
+            v1.resize(hdr1[1]);
+            v2.resize(hdr2[1]);
+            if (hdr1[1] > 0 && std::fread(v1.data(), 8, hdr1[1], f1) != hdr1[1]) { std::fclose(f1); std::fclose(f2); return false; }
+            if (hdr2[1] > 0 && std::fread(v2.data(), 8, hdr2[1], f2) != hdr2[1]) { std::fclose(f1); std::fclose(f2); return false; }
+
+            // Sort raw (key_hi << cbits | count) BEFORE thresholding so any k-mer with c >= 1
+            // in the other parent is excluded (prevents low-count dropout false hap-mers).
+            auto sort_nonzero = [&](std::vector<uint64_t>& v) {
+                size_t w = 0;
+                for (uint64_t raw : v) {
+                    if ((raw & cmask) > 0) v[w++] = raw;
+                }
+                v.resize(w);
+                std::sort(v.begin(), v.end());
+            };
+            sort_nonzero(v1);
+            sort_nonzero(v2);
+
+            auto push_entry = [&](uint64_t h_hi, uint64_t hap_bit) {
+                uint64_t x = (h_hi << pre) | (uint64_t)b;
+                size_t fb = (size_t)(x & FAST_MASK);
+                fbuckets[fb].push_back(((x >> FAST_BITS) << 1) | hap_bit);
+            };
+            size_t i = 0, j = 0;
+            while (i < v1.size() && j < v2.size()) {
+                uint64_t k1 = v1[i] >> cbits;
+                uint64_t k2 = v2[j] >> cbits;
+                if (k1 < k2) {
+                    int c1 = (int)(v1[i] & cmask);
+                    if (c1 >= min_cnt1 && c1 <= max_cnt1) { push_entry(k1, 0ULL); n_hap1_kmers++; }
+                    ++i;
+                } else if (k2 < k1) {
+                    int c2 = (int)(v2[j] & cmask);
+                    if (c2 >= min_cnt2 && c2 <= max_cnt2) { push_entry(k2, 1ULL); n_hap2_kmers++; }
+                    ++j;
+                } else {
+                    ++i; ++j; // present in both parents (even c=1) -> not a unique hap-mer
+                }
+            }
+            while (i < v1.size()) {
+                int c1 = (int)(v1[i] & cmask);
+                if (c1 >= min_cnt1 && c1 <= max_cnt1) { push_entry(v1[i] >> cbits, 0ULL); n_hap1_kmers++; }
+                ++i;
+            }
+            while (j < v2.size()) {
+                int c2 = (int)(v2[j] & cmask);
+                if (c2 >= min_cnt2 && c2 <= max_cnt2) { push_entry(v2[j] >> cbits, 1ULL); n_hap2_kmers++; }
+                ++j;
+            }
+        }
+        std::fclose(f1);
+        std::fclose(f2);
+
+        #pragma omp parallel for schedule(dynamic, 256)
+        for (size_t fb = 0; fb < FAST_BKTS; ++fb) {
+            std::sort(fbuckets[fb].begin(), fbuckets[fb].end());
+            fbuckets[fb].shrink_to_fit();
+        }
+        active = true;
+        std::cerr << "[CARINA-TRIO] Loaded parental hap-mers (k=" << k
+                  << " cnt=" << min_cnt1 << ".." << max_cnt1 << "/" << min_cnt2 << ".." << max_cnt2
+                  << "): hap1=" << n_hap1_kmers << " hap2=" << n_hap2_kmers << " (~"
+                  << ((n_hap1_kmers + n_hap2_kmers) * 8 / (1024 * 1024)) << " MB)\n";
+        return true;
+    }
+
+    // Strided lookup (default stride 4 samples 7-8 distinct k-mers across each variant position)
+    std::pair<int, int> count_seq(const std::string& seq, int step = 4) const {
+        if (!active || (int)seq.size() < k) return {0, 0};
+        const int shift = (k - 1) * 2;
+        const size_t stride = (size_t)std::max(1, step);
+        uint64_t xf = 0, xr = 0;
+        int l = 0;
+        int c1 = 0, c2 = 0;
+        const size_t n = seq.size();
+        const char* s = seq.data();
+        for (size_t i = 0; i < n; ++i) {
+            int c = -1;
+            switch (s[i]) {
+                case 'A': case 'a': c = 0; break;
+                case 'C': case 'c': c = 1; break;
+                case 'G': case 'g': c = 2; break;
+                case 'T': case 't': c = 3; break;
+                default: c = -1; break;
+            }
+            if (c >= 0) {
+                xf = ((xf << 2) | (uint64_t)c) & k_mask;
+                xr = (xr >> 2) | ((uint64_t)(3 - c) << shift);
+                if (++l >= k && (stride == 1 || (i % stride) == 0)) {
+                    uint64_t y = (xf < xr) ? xf : xr;
+                    uint64_t x = yak_hash64(y, k_mask);
+                    const auto& bv = fbuckets[(size_t)(x & FAST_MASK)];
+                    uint64_t key_hi = x >> FAST_BITS;
+                    uint64_t target = key_hi << 1;
+                    auto it = std::lower_bound(bv.begin(), bv.end(), target);
+                    if (it != bv.end() && ((*it) >> 1) == key_hi) {
+                        if ((*it) & 1ULL) ++c2; else ++c1;
+                    }
+                }
+            } else {
+                l = 0; xf = 0; xr = 0;
+            }
+        }
+        return {c1, c2};
+    }
+
+    uint8_t classify_seq(const std::string& seq) const {
+        auto [c1, c2] = count_seq(seq, 4);
+        if (c1 >= 2 && c1 >= 3 * c2 + 1) return 1;
+        if (c2 >= 2 && c2 >= 3 * c1 + 1) return 2;
+        return 0;
+    }
+};
+
+} // namespace carina_ext
+

@@ -2,18 +2,18 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/carina/blob/main/paper/CARINA.pdf)
 
-**v0.4.0** · One command assembles PacBio HiFi, Oxford Nanopore, Illumina paired-end, or an unlabeled mix of all three — no technology flags, genome size, or ploidy switch.
+**v0.5.0** · One command assembles PacBio HiFi, Oxford Nanopore, Illumina paired-end, or an unlabeled mix of all three — no technology flags, genome size, or ploidy switch.
 
 https://github.com/user-attachments/assets/8e872319-a225-4d9e-a840-8d3d904ec90f
 
 **CARINA** (**C**overage-**A**daptive **R**egime-**I**nvariant **N**on-parametric **A**ssembler) is a C++20/OpenMP haplotype-resolved *de novo* assembler with zero tuning knobs. It learns read regimes, error profiles, and local ploidy from the reads themselves, and can phase haplotypes from parental reads.
 
-## What's new in v0.4.0
+## What's new in v0.5.0
 
-- **Trio binning:** parental reads (HiFi, ONT, or Illumina) phase a long-read proband into `--out-hap1` / `--out-hap2`.
-- **Duo mode (experimental):** phasing from a single parent with `--maternal` or `--paternal` alone.
-- **Native BAM/uBAM input:** long-read BAMs are read directly, with output bit-exact to the FASTQ run.
-- **No regressions:** without parents, output is byte-for-byte identical to v0.3.0.
+- **External-memory sharded WGS engine (`--external-mem`):** streams HiFi long-read corpora via 64-shard 2-bit stores with optional parental `.yak` trio databases (`--hap1-yak`/`--hap2-yak`) and `--primary`/`--hap1`/`--hap2` outputs.
+- **LCHIL SNP lifting, coalescent LLR, cavity Ising BP, and insertion-complete polishing (ext-mem):** on HG002 chr20:10–15 Mb, cuts Trio switch error 2.6× (0.85% → 0.33%) and HiFi-only switch error 2.3× (1.04% → 0.44%), raises raw yak QV +0.30 to +1.18, and restores 197–258 bp of sparse insertion edits.
+- **Zero in-memory regressions:** the default in-memory engine (microbial/yeast HiFi, ONT, Illumina, hybrid, and `--maternal`/`--paternal` trio) is byte-for-byte identical to v0.4.0.
+- **Community PR #1 + BAM hardening:** removes the 1,000-record BAM peek cap for order-independent mixed-length uBAMs, validates BAM record geometry during peek, and unifies `trio_mode` naming across engines.
 
 Full release history: [CHANGELOG.md](CHANGELOG.md).
 
@@ -37,6 +37,10 @@ carina assemble -1 reads_R1.fastq.gz -2 reads_R2.fastq.gz --out assembly.fasta -
 # Trio-phased diploid assembly (FASTQ, FASTA, or uBAM/BAM)
 carina assemble --reads proband.ubam --maternal mother.fq.gz --paternal father.fq.gz \
     --out assembly.fasta --out-hap1 hap1_pat.fasta --out-hap2 hap2_mat.fasta --threads 16
+
+# External-memory human-scale WGS assembly (with optional parental .yak databases)
+carina assemble --reads hg002_hifi.fastq.gz --hap1-yak pat.yak --hap2-yak mat.yak \
+    --out all.fasta --primary pri.fasta --hap1 hap1.fasta --hap2 hap2.fasta --external-mem --threads 32
 ```
 
 ```python
@@ -53,12 +57,13 @@ print(res.n_contigs, res.n50, res.n_circular, res.regimes_detected)
 3. **Long-read correction.** Two rounds of windowed POA with a per-regime Beta-Binomial error model, strand-concordance tests, and scale-free removal of corrupted outlier reads.
 4. **Ploidy and phasing.** MDL flags chimeras, Bethe-Hessian eigenvalues give local ploidy (1–6), and Potts belief propagation phases reads on a bidirected string graph that is unzipped and polished.
 5. **Trio phasing.** Parent-unique 31-mers label proband reads, and three damped message-passing rounds spread that phase across read overlaps.
+6. **External-memory WGS.** Large HiFi corpora (selected explicitly with `--external-mem`, `--hap1-yak`/`--hap2-yak`, or a comma-separated multi-file `--reads` list; concatenate multi-file ONT runs for the default in-memory engine) stream through 64-shard 2-bit stores with LCHIL SNP lifting, coalescent LLR voting, cavity Ising BP, and insertion-complete polishing.
 
 An optional CUDA eigensolver lives in `carina.gpu_bethe`.
 
 ## Benchmarks
 
-Single-sample results come from the frozen v0.3.0 engine; v0.4.0 output is byte-for-byte identical when no parents are given. Synthetic tests ran at 16 threads; real genomes ran at 32 threads for every tool (hifiasm v0.25.0-r726, Flye v2.9.7-b1802, SPAdes v4.3.0, MEGAHIT v1.2.9). Raw results live in `benchmarks/`.
+In-memory single-sample results match frozen v0.3.0/v0.4.0 byte-for-byte when no parents are given; in-memory trio results match v0.4.0 byte-for-byte. Synthetic tests ran at 16 threads; real genomes ran at 32 threads for every tool (hifiasm v0.25.0-r726, Flye v2.9.7-b1802, SPAdes v4.3.0, MEGAHIT v1.2.9). Raw results live in `benchmarks/`.
 
 ### Synthetic stress suite (14 tests)
 
@@ -139,6 +144,36 @@ HG002 proband with HG003 (father) and HG004 (mother), scored by `yak trioeval` a
 - **Synthetic families:** at ≥ 0.10% heterozygosity, full trio with HiFi (≥ 6×/hap) or Illumina 2×150 (20×/hap) parents keeps wrong-parent mixing ≤ 1.5% (≥ 98% haplotype purity).
 - **uBAM parity:** the HG002 CMRG chr20 uBAM gives bit-exact identical combined and haplotype FASTAs to the FASTQ input.
 
+### External-memory WGS engine (HG002 chr20:10–15 Mb, HiFi)
+
+The external-memory engine is validated for HiFi long reads (not ONT or short reads). On HG002 chr20:10–15 Mb (`benchmarks/v050_breakthrough.json`), v0.5.0 cuts Trio switch error 2.6× and HiFi-only switch error 2.3× while emitting more contigs and total sequence than hifiasm 0.25.0.
+
+| Mode / Engine | Contigs | Total (Mb) | RAM (GiB) | Hap1 N50 | Hap1 switch | Hap1 Hamming | Hap2 N50 | Hap2 switch | Hap2 Hamming |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **CARINA v0.5.0 (Trio ext-mem)** | 229 | 14.45 | 1.50 | 141.9 kb | 0.38% | 0.32% | 123.3 kb | 0.28% | 0.73% |
+| CARINA v0.4-ext (Trio ext-mem) | 161 | 14.08 | 1.48 | 323.4 kb | 0.84% | 1.14% | 298.3 kb | 0.89% | 1.17% |
+| hifiasm 0.25.0 (Trio) | 3 | 10.14 | — | 4.75 Mb | 0.38% | 1.20% | 5.06 Mb | 0.47% | 0.90% |
+| **CARINA v0.5.0 (HiFi-only ext)** | 193 | 13.48 | 1.43 | 193.6 kb | 0.65% | 1.05% | 97.0 kb | 0.27% | 0.22% |
+| CARINA v0.4-ext (HiFi-only ext) | 180 | 13.15 | 1.42 | 132.2 kb | 1.40% | 2.11% | 99.4 kb | 0.79% | 0.88% |
+
+- **Switch rate vs contiguity:** v0.5.0 matches or beats hifiasm 0.25.0 on switch rate (0.38% / 0.28% vs 0.38% / 0.47%), while hifiasm produces 3 contigs (10.14 Mb, 4.75 / 5.06 Mb N50) vs CARINA's 229 contigs (14.45 Mb, 141.9 / 123.3 kb N50).
+- **Polishing and QV:** raw yak QV rises +0.30 to +1.18 across haplotypes (Trio all: 41.46 → 42.73) with 197–258 bp of sparse insertion consensus edits restored.
+
+#### Full 3.1-Gb human WGS scaling (HG002 Trio, 32 threads)
+
+Measured on the external-memory engine prior to the v0.5.0 LCHIL/Ising-BP update (v0.4 external-memory engine, not yet re-run on v0.5.0; full receipts in `benchmarks/hg002_wgs_3gb_scaling.json` and `benchmarks/hg002_wgs3gb/`).
+
+![CARINA Full 3.1-Gb Human WGS Scaling](figures/fig4_hg002_wgs_3gb.png)
+
+| Scale / Assembler (32t Trio) | Time | Peak RAM | Hap1 ctgs (size) | Hap1 N50 | Hap1 QV | Hap1 sw / ham | Hap2 ctgs (size) | Hap2 N50 | Hap2 QV | Hap2 sw / ham |
+|---|---:|---:|---|---:|---:|---:|---|---:|---:|---:|
+| Full chr20 (66.5 Mb), **CARINA ext** | 5.7 min | 9.6 GB | 159 (68.4 Mb) | 4.04 Mb | 45.7 | 0.59% / 0.37% | 185 (69.7 Mb) | 3.70 Mb | 46.1 | 0.56% / 0.32% |
+| Full chr20 (66.5 Mb), hifiasm 0.25.0 | 4.9 min | 17.2 GB | 9 (66.5 Mb) | 62.34 Mb | 60.2 | 0.47% / 0.37% | 6 (66.1 Mb) | 25.21 Mb | 63.8 | 0.44% / 0.28% |
+| Full chr1 (248 Mb), **CARINA ext** | 19.0 min | 10.7 GB | 1,232 (303.5 Mb) | 4.49 Mb | 47.8 | 0.49% / 0.71% | 815 (273.6 Mb) | 6.14 Mb | 47.4 | 0.71% / 1.03% |
+| Full chr1 (248 Mb), hifiasm 0.25.0 | 24.3 min | 19.0 GB | 11 (251.8 Mb) | 140.86 Mb | 65.0 | 0.42% / 0.25% | 16 (244.0 Mb) | 76.83 Mb | 60.8 | 0.55% / 0.34% |
+| **3.1 Gb WGS (109.1 Gb), CARINA ext** | **5.94 h** | **105.4 GB** | 19,159 (3.28 Gb) | 1.90 Mb | 49.5 | 0.30% / 0.42% | 15,986 (3.35 Gb) | 2.21 Mb | 49.6 | 0.25% / 0.32% |
+| 3.1 Gb WGS (109.1 Gb), hifiasm 0.25.0 | 8.62 h | 118.0 GB | 297 (2.94 Gb) | 61.77 Mb | 63.5 | 0.28% / 0.19% | 263 (3.03 Gb) | 69.46 Mb | 64.1 | 0.18% / 0.12% |
+
 <details><summary>More results: chr20 CMRG trio region and GPU eigensolver parity</summary>
 
 ![CARINA Runtime, Memory & GPU Parity](figures/fig3_systems_and_gpu.png)
@@ -186,16 +221,19 @@ CARINA exposes zero tuning knobs on its CLI or Python API. These fixed internal 
 | Hap-mer LLR and propagation | `trio_hapmer.hpp`, `carina_phased_graph.hpp` | ε_h = 0.02 (3.89 nats/SNP); 3 Jacobi rounds (0.65 damping, `phase_prob >= 0.75`); cut at abs(LLR) ≥ 4.6 on both reads; junction/bridge abs(ΔLLR) ≥ 2.0; bubble/partition abs(LLR) ≥ 4.6 | Neighbor-consistent parental phasing |
 | Duo Mendelian exclusion | `trio_hapmer.hpp` | ≥ 15 non-supplied-parent 31-mers vs 0 in a shared overlap (±45 bp margin), ≥ 2 opposing votes; partition density ≥ 0.5× sister | Single-parent cutting and assignment |
 | Diploid contig partitioning | `trio_hapmer.hpp` | FracMinHash 1/64 (k = 31), sister containment ≥ 0.15 | Haplotype separation of contigs |
+| External-memory trigger | `main.cpp` | Explicit `--external-mem`, `--hap1-yak`/`--hap2-yak`, or multi-file `--reads` (no automatic size switch) | Routes HiFi WGS corpora to 64-shard 2-bit stores while keeping single-file ONT/microbial runs in memory |
+| LCHIL & coalescent LLR | `common.hpp`, `carina_ext_ec_ovl.hpp` | dL_raw = 0 SNP lifting; PairVote reject LLR < −3.0 × n_obs; 4× med_c yak repeat ceiling | Homopolymer-invariant phasing without over-filtering repeats |
+| Cavity Ising BP & polishing | `carina_ext_graph.hpp` | Sparse damped BP over unitigs (J = 0 on 0-SNP edges); softmax E-step + op=1 insertion restoration | Switch-free haplotype phasing and insertion-complete consensus |
 
 </details>
 
 ## Limitations
 
-- **Genome size:** the largest genome tested is 12 Mb (*S. cerevisiae*); 3.1 Gb human assembly needs an external-memory engine that does not exist yet.
-- **Memory:** 5 Mb bacterial HiFi needs ~10 GiB RAM.
-- **Real ONT:** complete chromosomes, but more contigs and lower QV than specialists (*E. coli* R10.4: 49 contigs, QV 31.2 vs Flye's 2 contigs, QV 39.3).
+- **External-memory scope:** `--external-mem` (also selected by `--hap1-yak`/`--hap2-yak` or comma-separated multi-file `--reads`) is validated for HiFi long reads only; pass `--external-mem` explicitly for large single-file HiFi sets and concatenate multi-file ONT runs for the default in-memory engine (not ONT, short reads, or BAM/uBAM inputs; BAM with `--external-mem` or multi-file `--reads` exits with code 2). On chr20:10–15 Mb it trails hifiasm on contiguity and duplication (229 contigs, 14.45 Mb, 141.9 / 123.3 kb N50 vs hifiasm's 3 contigs, 10.14 Mb, 4.75 / 5.06 Mb N50), and on full 3.1 Gb HG002 WGS (measured on the v0.4 external-memory engine: 5.94 h and 105.4 GB RAM vs hifiasm's 8.62 h and 118.0 GB, switch 0.25%–0.30%) CARINA trails hifiasm on contig N50 (1.90–2.21 Mb vs 61.8–69.5 Mb) and QV (49.5–49.6 vs 63.5–64.1); the full 3.1 Gb WGS run has not yet been repeated on v0.5.0.
+- **In-memory RAM:** 5 Mb bacterial HiFi on the default in-memory engine needs ~10 GiB RAM.
+- **Real ONT:** complete chromosomes on the in-memory engine, but more contigs and lower QV than specialists (*E. coli* R10.4: 49 contigs, QV 31.2 vs Flye's 2 contigs, QV 39.3).
 - **Real HiFi:** trails hifiasm on diploid yeast (N50 433.2 kb vs 468.9 kb; yak QV 49.0 vs 57.4).
-- **Phasing:** trio mode needs a long-read proband and ~6×/hap parents, and trails hifiasm on switch rate; duo mode can lose or duplicate sequence.
+- **Phasing:** in-memory trio needs a long-read proband and ~6×/hap parents, and trails hifiasm on switch rate; experimental single-parent duo mode can lose or duplicate sequence.
 
 Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitations-in-detail).
 
@@ -205,7 +243,7 @@ Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitati
 @software{tarashansky2026carina,
   author  = {Tarashansky, Alexander},
   title   = {CARINA: Zero-Tuning Haplotype-Resolved De Novo Genome Assembler},
-  version = {0.4.0},
+  version = {0.5.0},
   year    = {2026},
   url     = {https://github.com/openevidence/carina}
 }

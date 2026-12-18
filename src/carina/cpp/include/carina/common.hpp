@@ -316,48 +316,51 @@ static inline bool read_bam_zlib(const std::string& path, std::vector<std::pair<
 }
 
 
-// Streaming O(1)-RAM BAM peek: scans primary reads until any read >= long_bp or verified EOF
+// Streaming O(1)-RAM BAM peek: scans primary reads until any read >= long_bp or verified EOF,
+// validating BAM record geometry (l_read_name, n_cigar_op, l_seq vs block_size) before trusting l_seq.
 static inline bool peek_bam_zlib(const std::string& path, size_t long_bp, size_t& n_seen, bool& has_long) {
     n_seen = 0; has_long = false;
     gzFile gz = gzopen(path.c_str(), "rb");
     if (!gz) return false;
     gzbuffer(gz, 1 << 18);
-    auto read_exact = [&](void* dst, size_t n) -> bool {
-        uint8_t* p = static_cast<uint8_t*>(dst);
-        size_t got = 0;
-        while (got < n) {
-            int r = gzread(gz, p + got, (unsigned)std::min<size_t>(n - got, 1u << 22));
-            if (r <= 0) return false;
-            got += (size_t)r;
-        }
-        return true;
-    };
     char magic[4];
-    if (!read_exact(magic, 4) || std::memcmp(magic, "BAM\1", 4) != 0) { gzclose(gz); return false; }
+    if (gzread(gz, magic, 4) != 4 || std::memcmp(magic, "BAM\1", 4) != 0) { gzclose(gz); return false; }
     uint32_t l_text = 0;
-    if (!read_exact(&l_text, 4)) { gzclose(gz); return false; }
-    if (l_text > 0) { std::vector<char> hdr(l_text); if (!read_exact(hdr.data(), l_text)) { gzclose(gz); return false; } }
+    if (gzread(gz, &l_text, 4) != 4) { gzclose(gz); return false; }
+    if (l_text > 0) {
+        std::vector<char> skip(std::min<uint32_t>(l_text, 65536));
+        uint32_t rem = l_text;
+        while (rem > 0) {
+            uint32_t chunk = std::min<uint32_t>(rem, (uint32_t)skip.size());
+            if (gzread(gz, skip.data(), chunk) != (int)chunk) { gzclose(gz); return false; }
+            rem -= chunk;
+        }
+    }
     int32_t n_ref = 0;
-    if (!read_exact(&n_ref, 4)) { gzclose(gz); return false; }
-    for (int32_t i = 0; i < n_ref; ++i) {
-        uint32_t l_name = 0, l_ref = 0;
-        if (!read_exact(&l_name, 4)) { gzclose(gz); return false; }
-        std::vector<char> rname(l_name);
-        if (l_name > 0 && !read_exact(rname.data(), l_name)) { gzclose(gz); return false; }
-        if (!read_exact(&l_ref, 4)) { gzclose(gz); return false; }
+    if (gzread(gz, &n_ref, 4) != 4 || n_ref < 0) { gzclose(gz); return false; }
+    for (int32_t r = 0; r < n_ref; ++r) {
+        uint32_t l_name = 0;
+        if (gzread(gz, &l_name, 4) != 4) { gzclose(gz); return false; }
+        std::vector<char> tmp(l_name + 4);
+        if (gzread(gz, tmp.data(), (unsigned)(l_name + 4)) != (int)(l_name + 4)) { gzclose(gz); return false; }
     }
     std::vector<uint8_t> rec;
     uint32_t block_size = 0;
     while (true) {
         int r = gzread(gz, &block_size, 4);
         if (r == 0) break;
-        if (r != 4 || block_size < 32) { gzclose(gz); return false; }
+        if (r != 4 || block_size < 32 || block_size > (256u << 20)) { gzclose(gz); return false; }
         rec.resize(block_size);
-        if (!read_exact(rec.data(), block_size)) { gzclose(gz); return false; }
-        uint16_t flag = 0; int32_t l_seq = 0;
-        std::memcpy(&flag, rec.data() + 14, 2);
-        std::memcpy(&l_seq, rec.data() + 16, 4);
-        if ((flag & 0x900u) != 0u || l_seq <= 0) continue;
+        if (gzread(gz, rec.data(), block_size) != (int)block_size) { gzclose(gz); return false; }
+        uint8_t l_read_name = rec[8];
+        uint16_t n_cigar_op = 0; std::memcpy(&n_cigar_op, rec.data() + 12, 2);
+        uint16_t flag = 0; std::memcpy(&flag, rec.data() + 14, 2);
+        int32_t l_seq = 0; std::memcpy(&l_seq, rec.data() + 16, 4);
+        if (l_seq < 0) { gzclose(gz); return false; }
+        size_t need = 32ULL + (size_t)l_read_name + 4ULL * (size_t)n_cigar_op
+                    + (((size_t)l_seq + 1ULL) >> 1) + (size_t)l_seq;
+        if (need > (size_t)block_size) { gzclose(gz); return false; }
+        if (flag & (0x100 | 0x800)) continue;
         ++n_seen;
         if ((size_t)l_seq >= long_bp) { has_long = true; break; }
     }
@@ -559,5 +562,300 @@ struct MateHyperedge {
     bool same_strand = false;        // true if mate reads have same canonical strand on original DNA
     // For Illumina FR pair: if read1 is on + of u near end, read2 should be on - of v near start
 };
+
+
+// =============================================================================
+// Shared First-Principles Primitives:
+//   1. Exact allele-conditioned without-replacement coalescent LLR
+//   2. Length-Conserving Differential Lifting (LCHIL, dL_raw == 0)
+//   3. Damped sparse signed-edge Ising cavity Belief Propagation
+// =============================================================================
+
+static inline double coalescent_llr_biallelic(
+    bool is_a2_a, bool is_a2_b, int K, int m1, int m2, double ea, double eb
+) {
+    if (K < 2) return 0.0;
+    const double e1a = is_a2_a ? ea : (1.0 - ea);
+    const double e2a = is_a2_a ? (1.0 - ea) : ea;
+    const double e1b = is_a2_b ? eb : (1.0 - eb);
+    const double e2b = is_a2_b ? (1.0 - eb) : eb;
+    const double dK = (double)K;
+    const double dm1 = (double)m1;
+    const double dm2 = (double)m2;
+    const double p_same = (dm1 * e1a * e1b + dm2 * e2a * e2b) / dK;
+    const double p_diff = (dm1 * (dm1 - 1.0) * e1a * e1b +
+                           dm2 * (dm2 - 1.0) * e2a * e2b +
+                           dm1 * dm2 * (e1a * e2b + e2a * e1b)) / (dK * (dK - 1.0));
+    return std::log(std::max(1e-12, p_same) / std::max(1e-12, p_diff));
+}
+
+struct LchilDiff {
+    int32_t raw_pos;   // raw-bp coordinate on template u
+    int32_t u_tok;     // RLE token index on template u
+    uint8_t ref_b;     // base2code of template u (0..3)
+    uint8_t alt_b;     // base2code of neighbor v (0..3)
+    uint8_t is_neg;    // physical strand of neighbor (0=+, 1=-)
+    uint8_t _pad;
+    int32_t nb_id;     // caller-assigned neighbor index
+};
+
+struct LchilNonConserving {
+    int32_t u_tok;
+    int32_t nb_id;
+    uint8_t is_neg;
+    uint8_t is_del;    // 1 if consumes u token (deletion in v), 0 if insertion in v
+};
+
+static inline void compute_rle_raw_offsets(const RLESeq& R, std::vector<int32_t>& raw_off) {
+    const size_t L = R.bases.size();
+    raw_off.resize(L + 1);
+    int32_t acc = 0;
+    for (size_t i = 0; i < L; ++i) {
+        raw_off[i] = acc;
+        acc += (int32_t)R.runs[i];
+    }
+    raw_off[L] = acc;
+}
+
+// Lift minimal raw-length-conserving (dL_raw == 0) RLE alignment bubbles (<= 3 core tokens,
+// up to 1 flanking matched-base anchor on each side) and adjacent matched-base +/-1 run-boundary
+// shifts into exact raw-bp single-nucleotide differences on template u.
+// Returns the number of lifted diffs falling strictly inside [ib_u, ie_u).
+static inline int extract_lchil_from_cigar(
+    const RLESeq& RU,
+    const std::vector<int32_t>& raw_off_u,
+    const RLESeq& RV,
+    int32_t u_beg,
+    int32_t v_beg,
+    const std::vector<uint32_t>& cigar,
+    int32_t nb_id,
+    uint8_t is_neg,
+    int32_t ib_u,
+    int32_t ie_u,
+    std::vector<LchilDiff>* out_diffs,
+    std::vector<LchilNonConserving>* out_nc
+) {
+    const int32_t Lu = (int32_t)RU.bases.size();
+    const int32_t Lv = (int32_t)RV.bases.size();
+    int int_cnt = 0;
+    constexpr int MAX_RAW_EXP = 64;
+
+    int32_t last_consumed_u = u_beg - 1;
+    bool in_bub = false;
+    int bub_max_l = 0;
+    int32_t b_u0 = 0, b_v0 = 0;
+    int match_run = 0;
+
+    auto flush_bubble = [&](int32_t u0, int32_t u1, int32_t v0, int32_t v1, int max_l, int max_r) {
+        bool resolved = false;
+        if ((u1 - u0) <= 3 && (v1 - v0) <= 3 && (u1 > u0 || v1 > v0)) {
+            for (int tot_e = 0; tot_e <= max_l + max_r && !resolved; ++tot_e) {
+              for (int dl = std::min(tot_e, max_l); dl >= std::max(0, tot_e - max_r); --dl) {
+                int dr = tot_e - dl;
+                if (u0 - dl <= last_consumed_u) continue;
+                int32_t au0 = u0 - dl, au1 = u1 + dr;
+                int32_t av0 = v0 - dl, av1 = v1 + dr;
+                if (au0 < 0 || au1 > Lu || av0 < 0 || av1 > Lv) continue;
+                int32_t lu_raw = raw_off_u[au1] - raw_off_u[au0];
+                if (lu_raw <= 0 || lu_raw > MAX_RAW_EXP) continue;
+                int32_t lv_raw = 0;
+                for (int32_t j = av0; j < av1; ++j) lv_raw += (int32_t)RV.runs[j];
+                if (lv_raw != lu_raw) continue;
+
+                char bu[MAX_RAW_EXP], bv[MAX_RAW_EXP];
+                int32_t tu[MAX_RAW_EXP];
+                int pu = 0;
+                for (int32_t i = au0; i < au1; ++i) {
+                    char ch = RU.bases[i];
+                    uint16_t rn = RU.runs[i];
+                    for (uint16_t r = 0; r < rn; ++r) { bu[pu] = ch; tu[pu] = i; ++pu; }
+                }
+                int pv = 0;
+                for (int32_t j = av0; j < av1; ++j) {
+                    char ch = RV.bases[j];
+                    uint16_t rn = RV.runs[j];
+                    for (uint16_t r = 0; r < rn; ++r) { bv[pv++] = ch; }
+                }
+                int n_mm = 0;
+                int mm_idx[3];
+                for (int k = 0; k < lu_raw; ++k) {
+                    if (bu[k] != bv[k]) {
+                        if (n_mm < 3) mm_idx[n_mm] = k;
+                        ++n_mm;
+                    }
+                }
+                if (n_mm >= 1 && n_mm <= 2) {
+                    for (int m = 0; m < n_mm; ++m) {
+                        int k = mm_idx[m];
+                        int32_t ut = tu[k];
+                        if (ut >= ib_u && ut < ie_u) ++int_cnt;
+                        if (out_diffs) {
+                            out_diffs->push_back({
+                                raw_off_u[au0] + k,
+                                ut,
+                                base2code(bu[k]),
+                                base2code(bv[k]),
+                                is_neg,
+                                0,
+                                nb_id
+                            });
+                        }
+                    }
+                    last_consumed_u = au1 - 1;
+                    resolved = true;
+                    break;
+                }
+              }
+            }
+        }
+        if (!resolved) {
+            if (out_nc) {
+                if (u1 > u0) {
+                    for (int32_t t = u0; t < u1; ++t) {
+                        out_nc->push_back({t, nb_id, is_neg, 1});
+                    }
+                } else if (u0 > 0 && u0 < Lu) {
+                    out_nc->push_back({u0, nb_id, is_neg, 0});
+                }
+            }
+            if (u1 > u0) last_consumed_u = u1 - 1;
+        }
+    };
+
+    int32_t cu = u_beg, cv = v_beg;
+    for (uint32_t cop : cigar) {
+        uint32_t op = cop & 3u, len = cop >> 2;
+        if (op == 0) {
+            for (uint32_t k = 0; k < len; ++k) {
+                if (cu >= 0 && cu < Lu && cv >= 0 && cv < Lv && RU.bases[cu] == RV.bases[cv]) {
+                    if (in_bub) {
+                        int max_r = 1;
+                        while (max_r < 4 && cu + max_r < Lu && cv + max_r < Lv &&
+                               RU.bases[cu + max_r] == RV.bases[cv + max_r]) ++max_r;
+                        flush_bubble(b_u0, cu, b_v0, cv, bub_max_l, max_r);
+                        in_bub = false;
+                    } else if (match_run >= 1 && cu - 1 > last_consumed_u && cu > 0 && cv > 0) {
+                        int ru0 = (int)RU.runs[cu - 1], ru1 = (int)RU.runs[cu];
+                        int rv0 = (int)RV.runs[cv - 1], rv1 = (int)RV.runs[cv];
+                        if (ru0 != rv0 && (ru0 + ru1 == rv0 + rv1) &&
+                            std::abs(ru0 - rv0) == 1 && (ru0 + ru1) <= MAX_RAW_EXP) {
+                            int32_t rp, ut;
+                            uint8_t rb, ab;
+                            if (ru0 == rv0 + 1) {
+                                rp = raw_off_u[cu - 1] + rv0;
+                                ut = cu - 1;
+                                rb = base2code(RU.bases[cu - 1]);
+                                ab = base2code(RU.bases[cu]);
+                            } else {
+                                rp = raw_off_u[cu - 1] + ru0;
+                                ut = cu;
+                                rb = base2code(RU.bases[cu]);
+                                ab = base2code(RU.bases[cu - 1]);
+                            }
+                            if (ut >= ib_u && ut < ie_u) ++int_cnt;
+                            if (out_diffs) {
+                                out_diffs->push_back({rp, ut, rb, ab, is_neg, 0, nb_id});
+                            }
+                            last_consumed_u = cu;
+                        }
+                    }
+                    ++match_run;
+                } else {
+                    if (!in_bub) {
+                        in_bub = true;
+                        b_u0 = cu; b_v0 = cv;
+                        bub_max_l = std::min(4, match_run);
+                    }
+                    match_run = 0;
+                }
+                ++cu; ++cv;
+            }
+        } else if (op == 1) {
+            if (!in_bub) {
+                in_bub = true;
+                b_u0 = cu; b_v0 = cv;
+                bub_max_l = std::min(4, match_run);
+            }
+            match_run = 0;
+            cv += (int32_t)len;
+        } else {
+            if (!in_bub) {
+                in_bub = true;
+                b_u0 = cu; b_v0 = cv;
+                bub_max_l = std::min(4, match_run);
+            }
+            match_run = 0;
+            cu += (int32_t)len;
+        }
+    }
+    if (in_bub) {
+        flush_bubble(b_u0, cu, b_v0, cv, bub_max_l, 0);
+    }
+    return int_cnt;
+}
+
+struct IsingEdge {
+    int32_t u;
+    int32_t v;
+    float J;
+};
+
+static inline std::vector<double> solve_ising_bp(
+    int32_t n_nodes,
+    const std::vector<double>& h,
+    const std::vector<IsingEdge>& edges,
+    int max_iters = 40,
+    double damp = 0.5,
+    double tol = 1e-4
+) {
+    std::vector<double> b(n_nodes, 0.0);
+    for (int32_t i = 0; i < n_nodes && i < (int32_t)h.size(); ++i) b[i] = h[i];
+    if (n_nodes <= 1 || edges.empty()) return b;
+
+    struct DirEdge { int32_t src, dst, rev; double thJ; };
+    std::vector<DirEdge> de;
+    de.reserve(edges.size() * 2);
+    for (const auto& e : edges) {
+        if (e.u < 0 || e.u >= n_nodes || e.v < 0 || e.v >= n_nodes || e.u == e.v) continue;
+        if (std::abs((double)e.J) < 1e-9) continue;
+        double th = std::clamp(std::tanh((double)e.J), -0.999999, 0.999999);
+        int32_t id = (int32_t)de.size();
+        de.push_back({e.u, e.v, id + 1, th});
+        de.push_back({e.v, e.u, id, th});
+    }
+    const int32_t E = (int32_t)de.size();
+    if (E == 0) return b;
+
+    std::vector<std::vector<int32_t>> in_e(n_nodes);
+    for (int32_t i = 0; i < E; ++i) in_e[de[i].dst].push_back(i);
+
+    std::vector<double> m_cur(E, 0.0), m_nxt(E, 0.0), sum_in(n_nodes, 0.0);
+    for (int it = 0; it < max_iters; ++it) {
+        for (int32_t i = 0; i < n_nodes; ++i) {
+            double s = (i < (int32_t)h.size()) ? h[i] : 0.0;
+            for (int32_t ei : in_e[i]) s += m_cur[ei];
+            sum_in[i] = s;
+        }
+        double max_diff = 0.0;
+        for (int32_t i = 0; i < E; ++i) {
+            double cav = sum_in[de[i].src] - m_cur[de[i].rev];
+            double prod = std::clamp(de[i].thJ * std::tanh(cav), -0.999999, 0.999999);
+            double upd = std::atanh(prod);
+            double nv = (1.0 - damp) * m_cur[i] + damp * upd;
+            double d = std::abs(nv - m_cur[i]);
+            if (d > max_diff) max_diff = d;
+            m_nxt[i] = nv;
+        }
+        m_cur.swap(m_nxt);
+        if (max_diff < tol) break;
+    }
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        double s = (i < (int32_t)h.size()) ? h[i] : 0.0;
+        for (int32_t ei : in_e[i]) s += m_cur[ei];
+        b[i] = s;
+    }
+    return b;
+}
+
 
 } // namespace carina

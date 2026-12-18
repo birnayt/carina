@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Run one frozen CARINA v0.3.0 binary across all 14 synthetic, 6 real dev, and 3 blind holdout genomes."""
 import os, sys, json, hashlib, subprocess, shutil, glob
-sys.path.insert(0, "/work/genome-asm/shootout")
+sys.path.insert(0, os.environ.get("CARINA_EVAL_DIR", "./benchmarks"))
 from eval_assembly import evaluate, read_fasta, calc_nx, calc_aun
 
-ROOT = "/work/genome-asm/carina_v030"
+ROOT = os.environ.get("CARINA_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = f"{ROOT}/src/carina/_bin/carina_core"
 MW = f"{ROOT}/benchmarks/measure_wait4"
 SHA = hashlib.sha256(open(BIN, "rb").read()).hexdigest()
@@ -13,8 +13,8 @@ BASE_R = os.environ.get("CARINA_BENCH_ROOT", "benchmarks")
 BH_DEV = f"{BASE_R}/blind_holdout"
 BH_NEW = f"{BASE_R}/blind_v09"
 BH_REF = f"{BASE_R}/blind_v02/references"
-INC = "/work/genome-asm/shootout/real_incumbents"
-WORK = "/work/genome-asm/carina_v030_final_runs"
+INC = os.environ.get("CARINA_INC_DIR", "./incumbents")
+WORK = os.environ.get("CARINA_WORK_DIR", "./bench_runs")
 os.makedirs(WORK, exist_ok=True)
 os.makedirs(os.path.join(BASE_R, "results_v030_final"), exist_ok=True)
 
